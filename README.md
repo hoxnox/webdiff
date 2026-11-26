@@ -42,6 +42,7 @@ Copy this block into your repository's `AGENTS.md` or `CLAUDE.md`. For a persona
 - When I ask to see a diff, a commit, or what changed, open that comparison in Webdiff even if I do not mention Webdiff by name.
 - Run `~/devel/webdiff/webdiff --agents` for the launch syntax and direct links. Reuse a matching instance or start one in a persistent session on the serving host's actual 10.43 address. Use port 0 to pick a free port and read the URL from the startup output.
 - When I ask for inline review comments, write the findings to a JSON file and pass it with `--comments FILE`. Use `line` for a single line and add an inclusive `end_line` for a block. Use basic Markdown in the JSON `text` field for emphasis, inline code, lists, fenced code blocks, and links. Keep `title` plain text.
+- For reviews of existing commits, resolve each revision to its full SHA and anchor each finding to that commit. Start Webdiff with `--commit SHA --comments FILE` and link to `?commit=FULL_SHA`. For a series in the same repository, launch exactly one Webdiff process with one port, one combined comments file, and repeated `--commit SHA` options. Return one base URL for the whole review; all commits are selectable in its history panel. Reserve `-- ...` and the `custom` key for explicitly requested aggregate comparisons.
 - Webdiff stops after one hour without an HTTP request by default. Each request resets the timer. For another idle timeout, pass `--timeout SECONDS` before the Git diff separator. Use `--timeout 0` when I ask to keep the server running indefinitely.
 - Verify that the direct URL opens the requested comparison, include the clickable link in your reply, and leave the server running for review.
 ```
@@ -79,12 +80,18 @@ Webdiff runs the custom comparison at startup. Patches appear side by side. Othe
 
 ## Inline review comments
 
-Start Webdiff with `--comments FILE` to display an agent's review beside the code. The file is a UTF-8 JSON array. Use basic Markdown in the JSON `text` field for emphasis, inline code, lists, fenced code blocks, and links. Keep `title` plain text. Use `\n` for line breaks in JSON. For example, save the following as `review.json`:
+Start Webdiff with `--comments FILE` to display an agent's review beside the code. The file is a UTF-8 JSON array. Use basic Markdown in the JSON `text` field for emphasis, inline code, lists, fenced code blocks, and links. Keep `title` plain text. Use `\n` for line breaks in JSON. For an existing commit, resolve its full SHA (replace `HEAD~1` with the revision to review):
+
+```sh
+git -C /path/to/repo rev-parse --verify 'HEAD~1^{commit}'
+```
+
+Replace the example hash below with that SHA and save the array as `review.json`:
 
 ```json
 [
   {
-    "commit": "working",
+    "commit": "0123456789abcdef0123456789abcdef01234567",
     "path": "clock.go",
     "side": "new",
     "line": 9,
@@ -96,10 +103,10 @@ Start Webdiff with `--comments FILE` to display an agent's review beside the cod
 ```
 
 ```sh
-.venv/bin/python webdiff /path/to/repo --comments review.json
+.venv/bin/python webdiff /path/to/repo --commit HEAD~1 --comments review.json
 ```
 
-Open **Uncommitted changes** and select the file. Use its repository-relative path and a 1-based source line number. Use `old` for the left pane or `new` for the right. The comparison key is `working`, `custom` for a startup diff, or a full commit hash. For custom patches use the path displayed in the viewer. Comments on folded context appear when you expand it. Comments are loaded at startup. For durable links, anchor them to a commit: edits to the working tree can move line numbers.
+Open the printed URL or share `/?commit=FULL_SHA`. Webdiff opens the first annotated file in the selected commit. For a multi-commit review, put all findings in the same array, keyed by their own commit SHAs. Launch once, for example `webdiff /path/to/repo --commit HEAD~2 --commit HEAD~1 --commit HEAD --comments review.json`, and share the single base URL. Use its repository-relative path and a 1-based source line number. Use `old` for the left pane or `new` for the right. The comparison key is `working`, `custom` for a startup diff, or a full commit hash. For custom patches use the path displayed in the viewer. Comments on folded context appear when you expand it. Comments are loaded at startup. For durable links, anchor them to a commit: edits to the working tree can move line numbers.
 
 Use the speech-bubble toolbar button to show or hide all comments in the current file. Showing all also opens folded context containing a comment.
 

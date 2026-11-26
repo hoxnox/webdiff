@@ -31,13 +31,14 @@ comment_markdown = MarkdownIt("commonmark", {"html": False, "breaks": True}).dis
 parser = argparse.ArgumentParser(
     description="Open a local Git working tree in a browser-based diff viewer.",
     formatter_class=argparse.RawDescriptionHelpFormatter,
-    usage="%(prog)s [--listen HOST:PORT] [--timeout SECONDS] [--path PATH] [--comments FILE] [REPO] [-- GIT_DIFF_ARGS...]")
+    usage="%(prog)s [--listen HOST:PORT] [--timeout SECONDS] [--path PATH] [--commit REV ...] [--comments FILE] [REPO] [-- GIT_DIFF_ARGS...]")
 parser.add_argument("repo", nargs="?", default=".", help="Git working tree (default: current directory)")
 parser.add_argument("--listen", metavar="HOST:PORT", default="127.0.0.1:8080",
                     help="listen address (default: %(default)s), e.g. [::1]:8080")
 parser.add_argument("--timeout", metavar="SECONDS", type=int, default=3600,
                     help="stop after this many seconds without an HTTP request (default: 3600; 0: run indefinitely)")
 parser.add_argument("--path", help="Limit history to a repository-relative file or directory")
+parser.add_argument("--commit", metavar="REV", action="append", default=[], help="review a commit; repeat for a series in one server")
 parser.add_argument("--comments", metavar="FILE", type=Path, help="load Markdown review comments from a JSON array")
 parser.add_argument("--agents", action="store_true", help="print the agent launch and linking guide, then exit")
 parser.epilog = """Examples:
@@ -45,6 +46,7 @@ parser.epilog = """Examples:
   webdiff ~/project --path src             Limit history to src
   webdiff ~/project --listen 10.43.0.8:0    Use a free port on this local interface
   webdiff ~/project --timeout 0            Run until stopped manually
+  webdiff ~/project --commit HEAD~1 --comments review.json
   webdiff ~/project -- --cached            Show staged changes
   webdiff ~/project -- main...HEAD -- src  Compare revisions under src
 
@@ -62,7 +64,15 @@ if args.agents:
 2. Run webdiff REPO --listen HOST:0 in a persistent session such as tmux.
    Each HTTP request resets the idle timeout (default: 3600 seconds). Set --timeout
    SECONDS before the diff separator, or use --timeout 0 to run indefinitely.
-   For custom comparisons append -- followed by individual git diff arguments.
+   For existing commits, use native commit review by default. Resolve each revision
+   with git -C REPO rev-parse --verify 'REV^{commit}'. Put its full SHA in each
+   finding's commit field. Run webdiff REPO --listen HOST:0 --commit SHA --comments FILE
+   with no trailing git diff arguments. For a series, start exactly ONE server:
+   webdiff REPO --listen HOST:0 --commit SHA1 --commit SHA2 --comments FILE
+   Repeat --commit for every revision, including those without findings. Use one
+   JSON array keyed by the individual SHAs and give the user ONE base URL.
+   Select each commit inside the shared history panel.
+   Use custom comparisons only for an explicitly requested aggregate/range diff.
    Port 0 asks the OS for a free port. Read the actual URL from the startup line.
 3. Link directly to the requested view:
    Working tree: URL?commit=working
@@ -70,8 +80,8 @@ if args.agents:
    Custom diff:  URL?commit=custom (start with the requested comparison)
    History:      URL
    To annotate the review, write a UTF-8 JSON array and pass --comments FILE
-   before the git diff separator. Example record:
-   {"commit":"working","path":"src/clock.go","side":"new","line":12,"end_line":16,"text":"**Regression test:** call `Describe(-1)`."}
+   at startup. Example record (replace the example hash with the reviewed SHA):
+   {"commit":"0123456789abcdef0123456789abcdef01234567","path":"src/clock.go","side":"new","line":12,"end_line":16,"text":"**Regression test:** call `Describe(-1)`."}
    Use working, custom, or the full commit hash. Use old for deleted lines and
    new for added lines. Line numbers are 1-based in the corresponding file version.
    For a block, set line to its first line and end_line to its last (inclusive).
@@ -79,7 +89,7 @@ if args.agents:
    Optionally add a short "title" stating the finding; put the explanation in "text".
    Write basic Markdown in "text": emphasis, inline code, fenced code blocks, lists and links.
    Keep "title" plain text. Use JSON newline escapes for lists and code blocks.
-   Start a separate instance for a new comments file.
+   Collect all findings for the review before launching the instance.
 4. Verify that the target URL returns HTTP 200, then give the user a clickable
    link. Leave the instance running for review. The toolbar power button stops it.""")
     sys.exit(0)
@@ -135,6 +145,17 @@ try:
     repo = Path(git("rev-parse", "--show-toplevel").rstrip(b"\n").decode(errors="surrogateescape"))
 except subprocess.CalledProcessError:
     parser.error("expected a Git working tree")
+
+review_commits = []
+if args.commit and custom_args is not None:
+    parser.error("choose either --commit REV or a custom comparison after --")
+for rev in args.commit:
+    try:
+        sha = git("rev-parse", "--verify", "--end-of-options", rev + "^{commit}").decode().strip()
+    except subprocess.CalledProcessError:
+        parser.error(f"unknown commit: {rev}")
+    if sha not in review_commits:
+        review_commits.append(sha)
 
 shutdown_token = secrets.token_urlsafe(32)
 style = Path(__file__).with_name("style.css").read_text()
@@ -610,7 +631,9 @@ def file_view(selected, query, offset=0, include_links=False):
         if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", selected):
             raise ValueError
         entries = changed_files(selected)
-        index = int(query.get("file", 0))
+        index = int(query["file"]) if "file" in query else next(
+            (i for i, (_, path) in enumerate(entries) if (selected, path.decode(errors="replace")) in comments), 0)
+
         if not 0 <= index < max(1, len(entries)):
             raise ValueError
         if include_links:
@@ -627,9 +650,13 @@ def render(query):
     if not 0 <= offset <= 2147483647:
         raise ValueError
     paths = ["--", args.path] if args.path else ["--"]
-    records = git("log", "--graph", "--no-color", "--decorate=full", "--branches", "--remotes",
-                  "--ignore-missing", "HEAD", "-51", f"--skip={offset}",
-                  "--format=%x00%H%x00%as%x00%an%x00%D%x00%s", *paths)
+    series = len(review_commits) > 1
+    log_format = "--format=%x00%H%x00%aI%x00%an%x00%D%x00%s"
+    if series:
+        records = git("log", "--no-walk=unsorted", "--decorate=full", log_format, *review_commits, "--")
+    else:
+        records = git("log", "--graph", "--no-color", "--decorate=full", "--branches", "--remotes",
+                      "--ignore-missing", "HEAD", "-51", f"--skip={offset}", log_format, *paths)
     graph_rows = []
     first_sha = ""
     count = 0
@@ -640,18 +667,21 @@ def render(query):
         commit = None
         if marker:
             count += 1
-            if count > 50:
+            if not series and count > 50:
                 break
             commit = fields.split("\0", 4)
             first_sha = first_sha or commit[0]
         graph_rows.append((lanes, commit))
-    selected = query.get("commit", "custom" if custom is not None else first_sha)
+    selected = query.get("commit", review_commits[0] if review_commits else ("custom" if custom is not None else first_sha))
     special = selected == "working" or (selected == "custom" and custom is not None)
     patch = ""
     revisions = [commit[0] for _, commit in graph_rows if commit]
     if selected and not special and selected not in revisions:
         if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", selected):
             raise ValueError
+        fields = git("show", "-s", "--decorate=full", "--format=%H%x00%aI%x00%an%x00%D%x00%s",
+                     selected).decode(errors="replace").rstrip("\n").split("\0", 4)
+        graph_rows.insert(0, ("", fields))
         revisions.append(selected)
     descriptions = {}
     if revisions:
@@ -663,7 +693,7 @@ def render(query):
     index, filename, files, patch = file_view(selected, query, offset, include_links=True)
     icons = upstream_icons()
     history = []
-    special_rows = [("working", "Uncommitted changes")]
+    special_rows = [] if series else [("working", "Uncommitted changes")]
     if custom is not None:
         special_rows.append(("custom", shlex.join(["git", "diff", *custom_args])))
     for key, title in special_rows:
@@ -688,7 +718,8 @@ def render(query):
                 display = name.removeprefix("refs/heads/").removeprefix("refs/remotes/")
                 branches.append(f'<span class="refs">{escape(head + arrow)}{icons.get(name, "")}'
                                 f'{escape(display)}</span>')
-        label = " ".join([escape(title), *branches, *tags, f"<small>{escape(author)}, {date}</small>"])
+        timestamp = f'<time datetime="{date}" title="{date}">{date[:16].replace("T", " ")}</time>'
+        label = " ".join([escape(title), *branches, *tags, f"<small>{escape(author)}, {timestamp}</small>"])
         _, totals = line_stats(sha)
         label += " " + format_counts(totals)
         # Extend incoming lanes through wrapped titles and expanded file lists.
@@ -704,9 +735,9 @@ def render(query):
                        f'<span>{drawing}</span></div><details data-sha="{sha}" {"open" if active else ""}>'
                        f'<summary><code>{sha[:8]}</code>{info} {label}</summary><div class="children">{files if active else ""}</div></details>'
                        f'<template id="message-{sha}">{escape(descriptions[sha])}</template></div>')
-    if offset:
+    if offset and not series:
         history.append(link("Newer commits", offset=max(0, offset-50)))
-    if count > 50:
+    if not series and count > 50:
         history.append(link("Older commits", offset=offset+50))
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Webdiff · {escape(repo.name)}</title>
