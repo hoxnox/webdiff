@@ -1,0 +1,858 @@
+#!/usr/bin/env python3
+import argparse
+import errno
+import re
+import secrets
+import shlex
+import sys
+import socket
+import subprocess
+import tempfile
+from collections import deque
+from difflib import SequenceMatcher
+from functools import lru_cache
+from html import escape, unescape
+from itertools import zip_longest
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from pygments import highlight
+from cpp_stdlib import CppStdlibFilter
+from pygments.formatters import HtmlFormatter
+from pygments.lexers import get_lexer_by_name
+
+parser = argparse.ArgumentParser(
+    description="Open a local Git working tree in a browser-based diff viewer.",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    usage="%(prog)s [--listen HOST:PORT] [--path PATH] [REPO] [-- GIT_DIFF_ARGS...]")
+parser.add_argument("repo", nargs="?", default=".", help="Git working tree (default: current directory)")
+parser.add_argument("--listen", metavar="HOST:PORT", default="127.0.0.1:8080",
+                    help="listen address (default: %(default)s), e.g. [::1]:8080")
+parser.add_argument("--path", help="Limit history to a repository-relative file or directory")
+parser.add_argument("--agents", action="store_true", help="print the agent launch and linking guide, then exit")
+parser.epilog = """Examples:
+  webdiff                                  Browse the current working tree
+  webdiff ~/project --path src             Limit history to src
+  webdiff ~/project --listen 10.43.0.8:0    Use a free port on this local interface
+  webdiff ~/project -- --cached            Show staged changes
+  webdiff ~/project -- main...HEAD -- src  Compare revisions under src
+
+Open the printed URL. Use the power button at the far right or Ctrl-C to stop the server."""
+argv = sys.argv[1:]
+separator = argv.index("--") if "--" in argv else len(argv)
+custom_args = argv[separator + 1:] if separator < len(argv) else None
+args = parser.parse_args(argv[:separator])
+if args.agents:
+    print("""Webdiff agent guide
+
+1. Identify the requested Git working tree and the serving host's actual 10.43.x.x
+   interface address (ip -4 -brief addr). Reuse an existing instance only if
+   it serves the requested repository and comparison.
+2. Run webdiff REPO --listen HOST:0 in a persistent session such as tmux.
+   For custom comparisons append -- followed by individual git diff arguments.
+   Port 0 asks the OS for a free port. Read the actual URL from the startup line.
+3. Link directly to the requested view:
+   Working tree: URL?commit=working
+   Commit:       URL?commit=FULL_SHA (resolve with git rev-parse --verify REV^{commit})
+   Custom diff:  URL?commit=custom (start with the requested comparison)
+   History:      URL
+4. Verify that the target URL returns HTTP 200, then give the user a clickable
+   link. Leave the instance running for review. The toolbar power button stops it.""")
+    sys.exit(0)
+address = re.fullmatch(r"(\[[^\[\]\s]+\]|[^:/?#@\[\]\s]+):([0-9]{1,5})", args.listen)
+if not address or int(address[2]) > 65535:
+    parser.error("--listen expects HOST:PORT or [IPv6]:PORT")
+host = address[1].strip("[]")
+port = int(address[2])
+repo = Path(args.repo).resolve()
+
+
+def git(*argv):
+    return subprocess.check_output(["git", "--literal-pathspecs", "-C", repo, *argv],
+                                   stderr=subprocess.DEVNULL)
+
+
+try:
+    repo = Path(git("rev-parse", "--show-toplevel").rstrip(b"\n").decode(errors="surrogateescape"))
+except subprocess.CalledProcessError:
+    parser.error("expected a Git working tree")
+
+shutdown_token = secrets.token_urlsafe(32)
+style = Path(__file__).with_name("style.css").read_text()
+
+
+def link(label, active=False, **params):
+    css = ' aria-current="true"' if active else ''
+    return f'<a{css} href="?{escape(urlencode(params))}">{label}</a>'
+
+
+LANGUAGES = {
+    "go": (".go",), "cpp": (".cc", ".cpp", ".cxx", ".c++", ".h", ".hh", ".hpp", ".hxx", ".ipp", ".tpp"),
+    "rust": (".rs",), "javascript": (".js", ".mjs", ".cjs"),
+    "html": (".html", ".htm"), "xml": (".xml", ".xsd", ".xsl", ".xslt", ".svg"),
+    "json": (".json",),
+}
+FORMATTER = HtmlFormatter(nowrap=True, style="friendly")
+style += FORMATTER.get_style_defs(".syntax")
+
+
+@lru_cache(maxsize=64)
+def cpp_functions(oid):
+    if not oid.strip(b"0"):
+        return {}
+    with tempfile.NamedTemporaryFile(suffix=".cpp") as source:
+        try:
+            source.write(git("cat-file", "blob", oid))
+        except subprocess.CalledProcessError:
+            return {}
+        source.flush()
+        try:
+            tags = subprocess.check_output(
+                ["ctags", "--options=NONE", "--fields=+neS", "--language-force=C++",
+                 "--kinds-C++=f", "--excmd=number", "-f", "-", source.name],
+                stderr=subprocess.DEVNULL)
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            return {}
+    functions = {}
+    ranges = []
+    for record in tags.decode(errors="replace").splitlines():
+        name, *fields = record.split("\t")
+        attrs = dict(field.split(":", 1) for field in fields[3:] if ":" in field)
+        if "line" in attrs and "end" in attrs:
+            scope = next((attrs[k] for k in ("class", "struct", "namespace") if k in attrs), "")
+            label = (scope + "::" if scope else "") + name + attrs.get("signature", "()")
+            ranges.append((int(attrs["line"]), int(attrs["end"]), label))
+    for start, end, label in sorted(ranges):
+        functions.update(dict.fromkeys(range(start, end + 1), label))
+    return functions
+
+
+def highlighted_versions(raw, filename):
+    suffix = Path(filename).suffix.lower()
+    language = next((name for name, extensions in LANGUAGES.items() if suffix in extensions), None)
+    index = re.search(rb"^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-7]+)?$", raw, re.M)
+    if not index or not re.search(rb"^@@ ", raw, re.M):
+        return [], []
+    lexer = get_lexer_by_name(language, stripnl=False, ensurenl=False) if language else None
+    if language == "cpp":
+        lexer.add_filter(CppStdlibFilter())
+    versions = []
+    for oid in index.groups():
+        if not oid.strip(b"0"):
+            versions.append([])
+            continue
+        try:
+            source = git("cat-file", "blob", oid).decode(errors="replace")
+        except subprocess.CalledProcessError:
+            versions.append([])
+            continue
+        lines = source.split("\n")
+        if not lines[-1]:
+            lines.pop()
+        if lexer and "\r" not in source.replace("\r\n", ""):
+            rendered = highlight(source, lexer, FORMATTER).split("\n")
+            versions.append(rendered[:len(lines)])
+        else:
+            versions.append([escape(line.removesuffix("\r")) for line in lines])
+    return versions
+
+
+def mark_changes(content, ranges):
+    """Apply source character offsets within the syntax lexer's HTML text nodes."""
+    pending = deque(ranges)
+    result = []
+    offset = 0
+    for piece in re.split(r"(<[^>]+>)", content):
+        if not pending or not piece or piece.startswith("<"):
+            result.append(piece)
+            continue
+        text = unescape(piece)
+        end = offset + len(text)
+        cursor = offset
+        while pending and pending[0][0] < end:
+            start, stop = pending[0]
+            left, right = max(cursor, start), min(stop, end)
+            result.append(escape(text[cursor-offset:left-offset]))
+            result.append("<mark>" + escape(text[left-offset:right-offset]) + "</mark>")
+            cursor = right
+            if stop > end:
+                break
+            pending.popleft()
+        result.append(escape(text[cursor-offset:]))
+        offset = end
+    return "".join(result)
+
+
+def replacement_pairs(removed, added):
+    """Find ordered, high-confidence matches; allow either side to skip lines."""
+    m, n = len(removed), len(added)
+    if not m or not n or m * n > 4096:
+        return
+    left = [line.strip() for _, line, _ in removed]
+    right = [line.strip() for _, line, _ in added]
+    words = {line: set(re.findall(r"\w+", line)) for line in left + right}
+    scores = [[0.0] * (n + 1) for _ in range(m + 1)]
+    paired = set()
+    for i in reversed(range(m)):
+        for j in reversed(range(n)):
+            a, b = left[i], right[j]
+            best = max(scores[i + 1][j], scores[i][j + 1])
+            if a == b and a:
+                similarity = 1.0
+            elif words[a] & words[b] and max(len(a), len(b)) <= 2048:
+                matcher = SequenceMatcher(None, a, b)
+                similarity = matcher.ratio() if matcher.quick_ratio() >= 0.8 else 0
+            else:
+                similarity = 0
+            if similarity >= 0.8 and similarity + scores[i + 1][j + 1] > best:
+                best = similarity + scores[i + 1][j + 1]
+                paired.add((i, j))
+            scores[i][j] = best
+    i = j = 0
+    while i < m and j < n:
+        if (i, j) in paired:
+            yield i, j
+            i += 1
+            j += 1
+        elif scores[i + 1][j] >= scores[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+
+
+def split_patch(raw, filename, requested_gap=None):
+    before, after = highlighted_versions(raw, filename)
+    rows = []
+    removed, added = [], []
+    in_hunk = False
+
+    is_cpp = Path(filename).suffix.lower() in LANGUAGES["cpp"]
+    functions = [{}, {}]
+    blobs = re.search(rb"^index ([0-9a-f]+)\.\.([0-9a-f]+)", raw, re.M)
+    if is_cpp and blobs and b"\n@@ " in raw and requested_gap is None:
+        functions = [cpp_functions(oid) for oid in blobs.groups()]
+    headers = []
+
+    def cell(number, text, version, kind="", ranges=(), note=""):
+        content = version[number - 1] if 0 < number <= len(version) else escape(text)
+        if ranges:
+            content = mark_changes(content, ranges)
+        return f'<td class="{kind}"><small>{number}</small>{content}{note}</td>'
+
+    old = new = 1
+    context_rows = None
+
+    def unchanged(old_number, new_number, text=""):
+        return ("<tr>" + cell(old_number, text, before) +
+                '<td class="bridge" aria-hidden="true"></td>' + cell(new_number, text, after) + "</tr>")
+
+    def gap(length, trailing=False):
+        nonlocal context_rows
+        if length <= 0 or old + length - 1 > len(before) or new + length - 1 > len(after):
+            return ""
+        if requested_gap == old:
+            context_rows = "".join(unchanged(old + i, new + i) for i in range(length))
+        label = f'{length} unchanged {"line" if length == 1 else "lines"}'
+        rows.append(f'<tr hidden id="gap-{old}"></tr>')
+        direction = "below" if trailing else "above"
+        arrow = "m3 5 5 5 5-5" if trailing else "m3 11 5-5 5 5"
+        return (f'<button data-gap="{old}" aria-expanded="false" aria-label="{label} {direction}" '
+                f'title="{label} {direction}"><svg width="12" height="12" viewBox="0 0 16 16" '
+                f'aria-hidden="true"><path d="{arrow}"/></svg></button>')
+
+    def render_run(left_lines, right_lines):
+        paired = min(len(left_lines), len(right_lines))
+        for i, (left, right) in enumerate(zip_longest(left_lines, right_lines)):
+            left_ranges, right_ranges = [], []
+            if left and right:
+                changes = SequenceMatcher(None, left[1], right[1],
+                                          autojunk=max(len(left[1]), len(right[1])) > 2048)
+                for tag, a, b, c, d in changes.get_opcodes():
+                    if tag != "equal":
+                        if a < b:
+                            left_ranges.append((a, b))
+                        if c < d:
+                            right_ranges.append((c, d))
+            left = cell(left[0], left[1], before, "del", left_ranges, left[2]) if left else "<td></td>"
+            right = cell(right[0], right[1], after, "add", right_ranges, right[2]) if right else "<td></td>"
+            bridge = ""
+            if i == 0 and paired:
+                bridge = f'<td aria-hidden="true" class="bridge changed" rowspan="{paired}"></td>'
+            elif i == paired:
+                insertion = bool(right_lines)
+                shape = ("M0 0 H32 V100 C14 100 18 0 0 0Z" if insertion else
+                         "M0 0 H32 C14 0 18 100 0 100Z")
+                kind = "insertion" if insertion else "deletion"
+                height = max(len(left_lines), len(right_lines))
+                bridge = (f'<td aria-hidden="true" class="bridge {kind}" rowspan="{height}">'
+                          f'<svg viewBox="0 0 32 100" preserveAspectRatio="none">'
+                          f'<path d="{shape}"/></svg></td>')
+            rows.append(f"<tr>{left}{bridge}{right}</tr>")
+
+    def flush():
+        old_start = new_start = 0
+        matches = list(replacement_pairs(removed, added))
+        for i, j in matches:
+            render_run(removed[old_start:i], [])
+            render_run([], added[new_start:j])
+            render_run([removed[i]], [added[j]])
+            old_start, new_start = i + 1, j + 1
+        render_run(removed[old_start:], [])
+        render_run([], added[new_start:])
+        removed.clear()
+        added.clear()
+
+    for line in raw.decode(errors="replace").removesuffix("\n").split("\n"):
+        hunk = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        if hunk:
+            flush()
+            start_old, start_new = map(int, hunk.groups())
+            controls = [gap(min(start_old - old, start_new - new))]
+            old, new = start_old, start_new
+            in_hunk = True
+            names = {}
+            heading = hunk.group() if is_cpp else line
+            headers.append((len(rows), heading, names, controls))
+            rows.append("")
+            continue
+        elif in_hunk:
+            if line.startswith("-"):
+                if old in functions[0]:
+                    names[functions[0][old]] = None
+                removed.append((old, line[1:], ""))
+                old += 1
+                continue
+            if line.startswith("+"):
+                if new in functions[1]:
+                    names[functions[1][new]] = None
+                added.append((new, line[1:], ""))
+                new += 1
+                continue
+            if line.startswith(" "):
+                flush()
+                rows.append(unchanged(old, new, line[1:]))
+                old += 1
+                new += 1
+                continue
+            if line.startswith(chr(92)) and (removed or added):
+                side = added if added else removed
+                number, text, _ = side[-1]
+                side[-1] = number, text, "<em>" + escape(line) + "</em>"
+                continue
+        elif line.startswith(("diff --git ", "index ", "--- ", "+++ ")):
+            continue
+        rows.append(f'<tr><td class="meta" colspan="3">{escape(line)}</td></tr>')
+    flush()
+    if in_hunk:
+        controls.append(gap(min(len(before) - old, len(after) - new) + 1, trailing=True))
+    if requested_gap is not None:
+        if context_rows is None:
+            raise ValueError
+        return context_rows
+    for row, heading, names, controls in headers:
+        label = " · ".join(names)
+        rows[row] = (f'<tr><td class="meta hunk" colspan="3">{escape(heading)}'
+                     f' {escape(label)}<span class="fold">{"".join(controls)}</span></td></tr>')
+    return "".join(rows)
+
+
+DIFF = ["diff-tree", "--root", "--diff-merges=first-parent", "--no-commit-id", "-r",
+        "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"]
+
+
+def file_patch(sha, path, requested_gap=None):
+    raw = git(*DIFF, "--full-index", "-p", sha, "--", path)
+    return split_patch(raw, path.decode(errors="replace"), requested_gap)
+
+
+def changed_files(sha):
+    if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", sha):
+        raise ValueError
+    entries = git(*DIFF, "--name-status", "-z", sha).split(b"\0")[:-1]
+    return list(zip(entries[::2], entries[1::2]))
+
+
+@lru_cache(maxsize=128)
+def line_stats(sha):
+    by_path = {}
+    added_total = deleted_total = 0
+    for record in git(*DIFF, "--numstat", "-z", sha).split(b"\0"):
+        if not record:
+            continue
+        added, deleted, path = record.split(b"\t", 2)
+        if added == b"-":
+            by_path[path] = None
+        else:
+            counts = int(added), int(deleted)
+            by_path[path] = counts
+            added_total += counts[0]
+            deleted_total += counts[1]
+    return by_path, (added_total, deleted_total)
+
+
+def format_counts(counts):
+    if counts is None:
+        return '<small>binary</small>'
+    added, deleted = counts
+    return (f'<span class="counts"><span class="plus">+{added}</span> '
+            f'<span class="minus">-{deleted}</span></span>')
+
+
+def file_links(entries, sha, offset, selected_index=None):
+    links = []
+    by_path, _ = line_stats(sha)
+    for index, (status, path) in enumerate(entries):
+        label = f'<b>{escape(status.decode())}</b> {escape(path.decode(errors="replace"))}'
+        label += " " + format_counts(by_path[path])
+        links.append(link(label, index == selected_index, offset=offset, commit=sha, file=index))
+    return "".join(links) or "<small>No changed files</small>"
+
+
+def upstream_icons():
+    fields = "%(refname)%00%(upstream:short)%00%(upstream:trackshort)%00%(upstream:track,nobracket)"
+    records = git("for-each-ref", "--format=" + fields, "refs/heads")
+    icons = {}
+    for record in records.decode(errors="replace").splitlines():
+        ref, upstream, state, detail = record.split("\0")
+        if state == "=":
+            continue
+        symbol = {">": "↑", "<": "↓", "<>": "↕"}.get(state, "?")
+        label = escape(f"{upstream}: {detail}" if upstream else "No upstream configured")
+        icons[ref] = (f'<span class="branch-state" role="img" aria-label="{label}" '
+                      f'title="{label}">{symbol}</span>')
+    return icons
+
+
+def working_entries():
+    try:
+        base = git("rev-parse", "--verify", "HEAD^{tree}").strip()
+    except subprocess.CalledProcessError:
+        base = subprocess.check_output(["git", "-C", repo, "hash-object", "-t", "tree", "--stdin"], input=b"").strip()
+    paths = ["--", args.path] if args.path else ["--"]
+    records = git("diff", "--no-renames", "--name-status", "-z", base, *paths).split(b"\0")[:-1]
+    entries = list(zip(records[::2], records[1::2]))
+    untracked = git("ls-files", "--others", "--exclude-standard", "-z", *paths)
+    entries.extend((b"?", path) for path in untracked.split(b"\0") if path)
+    return base, entries
+
+
+def working_patch(base, entry):
+    status, path = entry
+    options = ["--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--no-renames"]
+    if status != b"?":
+        return git("diff", *options, base, "--", path)
+    result = subprocess.run(["git", "-C", repo, "diff", "--no-index", *options, "--", "/dev/null", path],
+                            capture_output=True)
+    if result.returncode not in (0, 1):
+        raise ValueError
+    return result.stdout
+
+
+def custom_comparison():
+    result = subprocess.run(["git", "-C", repo, "diff", *custom_args], capture_output=True)
+    if result.returncode and not (result.returncode == 1 and
+                                  any(arg in custom_args for arg in ("--exit-code", "--quiet", "--no-index"))):
+        parser.error(result.stderr.decode(errors="replace").strip() or "git diff failed")
+    output = result.stdout
+    if not output.startswith(b"diff --git "):
+        return [("git diff", output, False)] if output else []
+    parts = re.split(rb"(?m)(?=^diff --git )", output)
+    patches = []
+    for part in filter(None, parts):
+        names = re.findall(rb"(?m)^(?:---|\+\+\+) (.+)$", part)
+        name = next((n.rstrip(b"\t") for n in reversed(names) if n != b"/dev/null"), None)
+        if name is None:
+            name = part.split(b"\n", 1)[0][11:]
+        filename = name.removeprefix(b"b/").removeprefix(b"a/").decode(errors="replace")
+        standard = bool(re.search(rb"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", part))
+        plain = any(a.startswith(("--word-diff", "--color-words", "--output-indicator")) for a in custom_args)
+        patches.append((filename, part, standard and not plain))
+    return patches
+
+
+custom = custom_comparison() if custom_args is not None else None
+
+
+def comparison_links(names, key, offset, selected=None):
+    return "".join(link(escape(name), i == selected, commit=key, file=i, offset=offset)
+                   for i, name in enumerate(names)) or "<small>No changed files</small>"
+
+
+def render(query):
+    offset = int(query.get("offset", 0))
+    if not 0 <= offset <= 2147483647:
+        raise ValueError
+    paths = ["--", args.path] if args.path else ["--"]
+    records = git("log", "--graph", "--no-color", "--decorate=full", "--branches", "--remotes",
+                  "--ignore-missing", "HEAD", "-51", f"--skip={offset}",
+                  "--format=%x00%H%x00%as%x00%an%x00%D%x00%s", *paths)
+    graph_rows = []
+    first_sha = ""
+    count = 0
+    for line in records.decode(errors="replace").split("\n"):
+        if not line:
+            continue
+        lanes, marker, fields = line.partition("\0")
+        commit = None
+        if marker:
+            count += 1
+            if count > 50:
+                break
+            commit = fields.split("\0", 4)
+            first_sha = first_sha or commit[0]
+        graph_rows.append((lanes, commit))
+    selected = query.get("commit", "custom" if custom is not None else first_sha)
+    special = selected == "working" or (selected == "custom" and custom is not None)
+    patch = ""
+    revisions = [commit[0] for _, commit in graph_rows if commit]
+    if selected and not special and selected not in revisions:
+        if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", selected):
+            raise ValueError
+        revisions.append(selected)
+    descriptions = {}
+    if revisions:
+        messages = git("log", "--no-walk=unsorted", "-z", "--format=%H%n%an <%ae>%n%aI%n%n%B",
+                       *revisions, "--")
+        for message in messages.decode(errors="replace").split("\0"):
+            if message:
+                descriptions[message.partition("\n")[0]] = message
+    index = 0
+    filename = ""
+    files = ""
+    if special:
+        index = int(query.get("file", 0))
+        if selected == "working":
+            base, entries = working_entries()
+            names = [path.decode(errors="replace") for _, path in entries]
+        else:
+            names = [name for name, _, _ in custom]
+        if not 0 <= index < max(1, len(names)):
+            raise ValueError
+        files = comparison_links(names, selected, offset, index)
+        if names:
+            filename = names[index]
+            if selected == "working":
+                raw, standard = working_patch(base, entries[index]), True
+            else:
+                _, raw, standard = custom[index]
+            patch = (split_patch(raw, filename) if standard else
+                     f'<tr><td colspan="3">{escape(raw.decode(errors="replace"))}</td></tr>')
+    elif selected:
+        if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", selected):
+            raise ValueError
+        entries = changed_files(selected)
+        index = int(query.get("file", 0))
+        if not 0 <= index < max(1, len(entries)):
+            raise ValueError
+        files = file_links(entries, selected, offset, index)
+        if entries:
+            path = entries[index][1]
+            filename = path.decode(errors="replace")
+            patch = file_patch(selected, path)
+
+    icons = upstream_icons()
+    history = []
+    special_rows = [("working", "Uncommitted changes")]
+    if custom is not None:
+        special_rows.append(("custom", shlex.join(["git", "diff", *custom_args])))
+    for key, title in special_rows:
+        active = selected == key
+        row_class = "graph-row selected" if active else "graph-row"
+        history.append(f'<div class="{row_class}"><details data-sha="{key}" {"open" if active else ""}>'
+                       f'<summary>{escape(title)}</summary><div class="children">{files if active else ""}'
+                       '</div></details></div>')
+    for lanes, commit in graph_rows:
+        drawing = escape(lanes.replace("*", "●").replace("|", "│"))
+        if commit is None:
+            history.append(f'<div class="connector" aria-hidden="true">{drawing}</div>')
+            continue
+        sha, date, author, refs, title = commit
+        active = sha == selected
+        branches, tags = [], []
+        for ref in filter(None, refs.split(", ")):
+            if ref.startswith("tag: "):
+                tags.append(f'<span class="refs git-tag">{escape(ref[5:].removeprefix("refs/tags/"))}</span>')
+            else:
+                head, arrow, name = ref.rpartition(" -> ")
+                display = name.removeprefix("refs/heads/").removeprefix("refs/remotes/")
+                branches.append(f'<span class="refs">{escape(head + arrow)}{icons.get(name, "")}'
+                                f'{escape(display)}</span>')
+        label = " ".join([escape(title), *branches, *tags, f"<small>{escape(author)}, {date}</small>"])
+        _, totals = line_stats(sha)
+        label += " " + format_counts(totals)
+        # Extend incoming lanes through wrapped titles and expanded file lists.
+        stripes = []
+        for column, char in enumerate(lanes):
+            if char in "|*":
+                stripes.append(f"linear-gradient(currentColor,currentColor) {column + 0.5}ch 0 / 1px 100% no-repeat")
+        background = ", ".join(stripes) or "none"
+        info = (f'<button class="info" data-commit="{sha}" aria-label="Commit details {sha[:8]}" '
+                f'aria-haspopup="dialog" title="Commit details">ⓘ</button>')
+        row_class = "graph-row selected" if active else "graph-row"
+        history.append(f'<div class="{row_class}"><div class="lanes" aria-hidden="true" style="background:{background}">'
+                       f'<span>{drawing}</span></div><details data-sha="{sha}" {"open" if active else ""}>'
+                       f'<summary><code>{sha[:8]}</code>{info} {label}</summary><div class="children">{files if active else ""}</div></details>'
+                       f'<template id="message-{sha}">{escape(descriptions[sha])}</template></div>')
+    if offset:
+        history.append(link("Newer commits", offset=max(0, offset-50)))
+    if count > 50:
+        history.append(link("Older commits", offset=offset+50))
+    return f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Webdiff · {escape(repo.name)}</title>
+<style>{style}</style><header><span><strong>Webdiff</strong> / {escape(repo.name)}</span>
+<div class="tools"><button id="tags" aria-controls="history" aria-pressed="true" aria-label="Show Git tags" title="Show Git tags">
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+<path d="M3 3h9l9 9-9 9-9-9z"/><circle cx="8" cy="8" r="1.2"/></svg></button>
+<button id="wrap" aria-controls="diff" aria-pressed="true" aria-label="Word wrap" title="Word wrap">
+<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"
+stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18M3 10h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 15h5"/></svg></button>
+<button id="shutdown" title="Stop Webdiff" aria-label="Stop Webdiff"><svg width="20" height="20" viewBox="0 0 24 24"
+fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+<path d="M12 2v10M7.2 5.6a8 8 0 1 0 9.6 0"/></svg></button></div></header>
+<main><article><section><h2>{escape(filename)}</h2><div id="diff" class="scroll" tabindex="0"><table aria-label="Side-by-side diff">
+<colgroup><col><col class="bridge-col"><col></colgroup><tbody class="syntax">{patch or '<tr><td colspan="3">No changes</td></tr>'}</tbody></table></div></section>
+<div id="divider" role="separator" aria-label="Resize file history" aria-orientation="horizontal" aria-controls="history" tabindex="0"></div>
+<nav id="history" class="history" aria-label="File history"><div class="tree">{''.join(history)}</div></nav></article></main>
+<dialog aria-labelledby="details-title">
+<form method="dialog"><button aria-label="Close" title="Close">×</button></form>
+<h2 id="details-title"></h2><dl><dt>Author</dt><dd id="author"></dd>
+<dt>Date</dt><dd id="date"></dd><dt>Commit</dt><dd><code id="hash"></code></dd></dl>
+<pre id="commit-body"></pre></dialog>
+<template id="current-message">{escape(descriptions.get(selected, ""))}</template>
+<script>
+const shutdown = document.querySelector('#shutdown');
+shutdown.onclick = async () => {{
+  shutdown.disabled = true;
+  try {{
+    const response = await fetch('/shutdown', {{method:'POST', headers:{{'X-Webdiff-Instance':'{shutdown_token}'}}}});
+    if (!response.ok) throw new Error();
+    const status = document.createElement('p');
+    status.textContent = 'Webdiff stopped. You can close this tab.';
+    document.body.replaceChildren(status);
+  }} catch {{
+    shutdown.disabled = false;
+    shutdown.title = 'Could not stop Webdiff. Click to retry.';
+  }}
+}};
+const tags = document.querySelector('#tags');
+function showTags(visible) {{
+  document.querySelector('#history').classList.toggle('hide-tags', !visible);
+  tags.setAttribute('aria-pressed', String(visible));
+}}
+try {{ showTags(localStorage.getItem('webdiff.tags') !== 'off'); }} catch {{}}
+tags.onclick = () => {{
+  const visible = tags.getAttribute('aria-pressed') !== 'true';
+  showTags(visible);
+  try {{ localStorage.setItem('webdiff.tags', visible ? 'on' : 'off'); }} catch {{}}
+}};
+const wrap = document.querySelector('#wrap');
+const diff = document.querySelector('#diff');
+diff.addEventListener('click', async e => {{
+  const button = e.target.closest('button[data-gap]');
+  if (!button || button.disabled) return;
+  const key = button.dataset.gap;
+  const expanded = button.getAttribute('aria-expanded') === 'true';
+  const row = document.getElementById('gap-' + key);
+  if (!button.dataset.loaded) {{
+    button.disabled = true;
+    try {{
+      const params = new URLSearchParams({{commit:'{selected}', file:{index}, gap:key}});
+      const response = await fetch('/context?' + params);
+      if (!response.ok) throw new Error();
+      const next = row.nextElementSibling;
+      row.insertAdjacentHTML('afterend', await response.text());
+      for (let item = row.nextElementSibling; item && item !== next; item = item.nextElementSibling)
+        item.dataset.context = key;
+      button.dataset.loaded = '1';
+    }} catch {{
+      button.title = 'Retry loading unchanged lines';
+      return;
+    }} finally {{ button.disabled = false; }}
+  }}
+  for (let item = row.nextElementSibling; item?.dataset.context === key; item = item.nextElementSibling)
+    item.hidden = expanded;
+  button.title = button.getAttribute('aria-label');
+  button.setAttribute('aria-expanded', String(!expanded));
+}});
+function setWrap(enabled) {{
+  diff.classList.toggle('nowrap', !enabled);
+  wrap.setAttribute('aria-pressed', String(enabled));
+}}
+try {{ setWrap(localStorage.getItem('webdiff.wrap') !== 'off'); }} catch {{}}
+wrap.onclick = () => {{
+  const enabled = wrap.getAttribute('aria-pressed') !== 'true';
+  setWrap(enabled);
+  try {{ localStorage.setItem('webdiff.wrap', enabled ? 'on' : 'off'); }} catch {{}}
+}};
+const divider = document.querySelector('#divider');
+const article = divider.parentElement;
+const panel = document.querySelector('#history');
+let fraction = 0.34;
+try {{
+  const saved = Number(localStorage.getItem('historyFraction'));
+  if (saved >= 0.1 && saved <= 0.8) fraction = saved;
+}} catch {{}}
+function resizeHistory(value) {{
+  fraction = Math.min(0.8, Math.max(0.1, value));
+  panel.style.height = (fraction * 100) + '%';
+  divider.setAttribute('aria-valuenow', Math.round(fraction * 100));
+}}
+function saveHeight() {{
+  try {{ localStorage.setItem('historyFraction', fraction); }} catch {{}}
+}}
+divider.setAttribute('aria-valuemin', 10);
+divider.setAttribute('aria-valuemax', 80);
+resizeHistory(fraction);
+let startY, startHeight;
+divider.addEventListener('pointerdown', e => {{
+  if (e.button !== 0 || !e.isPrimary) return;
+  startY = e.clientY;
+  startHeight = fraction;
+  divider.setPointerCapture(e.pointerId);
+}});
+divider.addEventListener('pointermove', e => {{
+  if (divider.hasPointerCapture(e.pointerId))
+    resizeHistory(startHeight + (startY - e.clientY) / article.clientHeight);
+}});
+divider.addEventListener('lostpointercapture', saveHeight);
+divider.addEventListener('keydown', e => {{
+  const sizes = {{ArrowUp:fraction+0.05, ArrowDown:fraction-0.05, Home:0.1, End:0.8}};
+  if (!Object.hasOwn(sizes, e.key)) return;
+  e.preventDefault();
+  resizeHistory(sizes[e.key]);
+  saveHeight();
+}});
+for (const node of document.querySelectorAll('.tree details')) {{
+  const children = node.querySelector('.children');
+  node.addEventListener('toggle', async () => {{
+    if (!node.open || children.childElementCount || children.dataset.loading) return;
+    children.dataset.loading = '1';
+    children.textContent = 'Loading…';
+    try {{
+      const response = await fetch('/files?' + new URLSearchParams({{commit:node.dataset.sha, offset:{offset}}}));
+      if (!response.ok) throw new Error();
+      children.innerHTML = await response.text();
+    }} catch {{
+      children.textContent = 'Could not load files. Collapse and reopen to retry.';
+    }} finally {{
+      delete children.dataset.loading;
+    }}
+  }});
+}}
+document.querySelector('.children [aria-current]')?.scrollIntoView({{block:'nearest'}});
+const dialog = document.querySelector('dialog');
+const selectedMessage = document.querySelector('#current-message').content.textContent;
+function showMessage(text) {{
+  const [sha, author, date, , ...lines] = text.split('\\n');
+  while (lines.length && !lines[0].trim()) lines.shift();
+  dialog.querySelector('#details-title').textContent = lines.shift() || 'Commit details';
+  dialog.querySelector('#author').textContent = author;
+  dialog.querySelector('#date').textContent = date.replace('T', ' ');
+  dialog.querySelector('#hash').textContent = sha;
+  const body = dialog.querySelector('#commit-body');
+  body.textContent = lines.join('\\n').replace(/^\\n+/, '').trimEnd();
+  body.hidden = !body.textContent;
+  dialog.showModal();
+}}
+document.querySelector('.tree').addEventListener('click', e => {{
+  const button = e.target.closest('button.info');
+  if (!button) return;
+  e.preventDefault();
+  showMessage(document.getElementById('message-' + button.dataset.commit).content.textContent);
+}});
+document.addEventListener('keydown', e => {{
+  if (e.key === 'L' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat && selectedMessage)
+    dialog.open ? dialog.close() : showMessage(selectedMessage);
+}});
+</script></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/shutdown":
+            self.send_error(404)
+            return
+        if self.headers.get("X-Webdiff-Instance") != shutdown_token:
+            self.send_error(403)
+            return
+        self.send_response(204)
+        self.end_headers()
+        self.wfile.flush()
+        self.server.shutdown()
+
+    def do_GET(self):
+        request = urlsplit(self.path)
+        if request.path == "/source-code-pro.woff2":
+            font = Path(__file__).with_name("source-code-pro.woff2").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "font/woff2")
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Content-Length", str(len(font)))
+            self.end_headers()
+            self.wfile.write(font)
+            return
+        if request.path not in ("/", "/files", "/context"):
+            self.send_error(404)
+            return
+        try:
+            query = {k:v[0] for k,v in parse_qs(request.query).items()}
+            if request.path == "/context":
+                sha = query.get("commit", "")
+                index = int(query.get("file", 0))
+                gap = int(query.get("gap", 0))
+                if sha == "working":
+                    base, entries = working_entries()
+                    if not 0 <= index < len(entries):
+                        raise ValueError
+                    entry = entries[index]
+                    page = split_patch(working_patch(base, entry), entry[1].decode(errors="replace"), gap).encode()
+                elif sha == "custom" and custom is not None and 0 <= index < len(custom):
+                    filename, raw, _ = custom[index]
+                    page = split_patch(raw, filename, gap).encode()
+                else:
+                    entries = changed_files(sha)
+                    if not 0 <= index < len(entries):
+                        raise ValueError
+                    page = file_patch(sha, entries[index][1], gap).encode()
+            elif request.path == "/files":
+                sha = query.get("commit", "")
+                offset = int(query.get("offset", 0))
+                if sha == "working":
+                    _, entries = working_entries()
+                    names = [path.decode(errors="replace") for _, path in entries]
+                    page = comparison_links(names, sha, offset).encode()
+                elif sha == "custom" and custom is not None:
+                    page = comparison_links([name for name, _, _ in custom], sha, offset).encode()
+                else:
+                    page = file_links(changed_files(sha), sha, offset).encode()
+            else:
+                page = render(query).encode()
+        except (ValueError, subprocess.CalledProcessError):
+            self.send_error(400, "Invalid revision or selection")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+
+
+class Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
+try:
+    server = Server((host, port), Handler)
+except OSError as error:
+    reason = error.strerror
+    if error.errno == errno.EADDRNOTAVAIL:
+        reason = f"address is unavailable on {socket.gethostname()}; choose a local interface address"
+    parser.exit(1, f"webdiff: cannot listen on {args.listen}: {reason}\n")
+
+with server:
+    print(f"Serving {repo} at http://{address[1]}:{server.server_port}/", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass

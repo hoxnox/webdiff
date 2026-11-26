@@ -1,0 +1,90 @@
+@font-face {font-family:"Source Code Pro";src:local("Source Code Pro"),url("/source-code-pro.woff2") format("woff2");font-display:swap}
+code {font-family:inherit}
+* {box-sizing:border-box}
+body {margin:0;height:100dvh;display:flex;flex-direction:column;background:#f6f8fa;color:#202b37;font:14px/1.35 "Source Code Pro",ui-monospace,"DejaVu Sans Mono",monospace}
+header {background:#182532;color:white;padding:9px 16px}
+main {display:flex;flex:1;min-height:0}
+article {flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
+summary,h2,dialog form {padding:8px 12px}
+h1,h2 {font-size:14px;margin:0;overflow-wrap:anywhere}
+button {font:inherit;cursor:pointer;flex-shrink:0}
+summary {cursor:pointer;font-weight:bold}
+a {display:block;color:inherit;text-decoration:none;padding:5px 12px;overflow-wrap:anywhere}
+a:hover {background:#eff5f9}
+.children a[aria-current] {background:#c5dff7;box-shadow:inset 3px 0 #2978bd}
+section {display:flex;flex:1;flex-direction:column;min-height:0;background:white}
+section h2,.history {border-top:1px solid #ccd4dc}
+.scroll {overflow:auto;flex:1}
+table {width:100%;border-collapse:collapse;table-layout:fixed;font-size:13px}
+td,th {padding:0 6px;vertical-align:top;border-right:1px solid #d4dce4}
+td {white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
+td small {display:inline-block;min-width:4ch;margin-right:1ch;color:#536577;text-align:right;user-select:none}
+td em {display:block;font-size:11px}
+th {position:sticky;top:0;background:#edf1f5;text-align:left;padding:4px 8px}
+.add {background:#dafbe1}.del {background:#ffebe9}.meta {background:#e4effa;color:#385b7c}
+dialog {position:relative;width:min(72ch,94vw);max-height:84dvh;padding:clamp(18px,4vw,32px);font:inherit;color:#202b37;background:#fff;border:1px solid #c1ced9;border-radius:12px;box-shadow:0 14px 64px #13253940}
+dialog form {position:absolute;top:10px;right:10px;padding:0}
+dialog button {width:32px;height:32px;font-size:20px;line-height:1;background:#eff3f6;color:#344958;border:0;border-radius:6px}
+dialog h2 {padding:0 30px 0 0;font-size:clamp(18px,3vw,23px);line-height:1.3}
+dialog dl {display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 16px;margin:18px 0 0;padding:14px;background:#f1f5f8;border-radius:7px}
+dialog dt {color:#536577}
+dialog dd {margin:0;overflow-wrap:anywhere}
+dialog code {color:#694793}
+dialog pre {margin:20px 0 0;font:inherit;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+dialog::backdrop {background:#17283880}
+@media(max-width:700px){td small {min-width:2ch}table {font-size:12px}}
+.history {height:min(34dvh,23rem);display:flex;flex-direction:column;background:white}
+.history h2 {background:#edf1f5}
+.tree {overflow:auto;flex:1}
+.tree summary {padding:3px 12px;font-weight:normal;overflow-wrap:anywhere}
+.tree code {color:#72549a}
+.tree small {color:#536577}
+.children {margin-left:22px;border-left:1px solid #ccd4dc}
+.children a {padding:2px 12px}
+@media(max-width:700px){.tree summary,.children a {padding-block:7px}}
+.graph-row {display:flex;padding-left:10px}
+.graph-row.selected,.graph-row.selected .lanes span {background:#edf5fc}
+.graph-row.selected summary {background:#dbeaf8}
+.graph-row details {flex:1;min-width:0}
+.graph-row summary {padding:0 6px}
+.lanes,.connector {white-space:pre;color:#4a7195;line-height:1.5}
+.lanes span {display:block;background:#f6f8fa}
+.lanes {flex:none}
+.connector {padding-left:10px}
+.refs {color:#244c73;background:#deebf8;border:1px solid #aec8e1;border-radius:2px;padding:0 4px;box-decoration-break:clone}
+.git-tag {color:#664800;background:#fff0bf;border-color:#dcc37d}
+#divider {flex:none;height:12px;cursor:row-resize;touch-action:none;user-select:none;display:grid;place-items:center;background:#e4eaf0}
+#divider::after {content:"";width:44px;height:3px;border-radius:2px;background:#8193a3}
+#divider:hover,#divider:focus-visible {background:#c9dcec}
+@media(pointer:coarse){#divider {height:22px}}
+.info {vertical-align:middle;margin:0 2px;padding:0 5px;min-width:28px;border:0;background:transparent;color:#27618b;font-size:19px;line-height:1.2}
+.info:hover {background:#dbeaf5}
+header {display:flex;align-items:center;justify-content:space-between;gap:8px}
+header span {overflow-wrap:anywhere}
+.tools {display:flex;gap:6px}
+.hide-tags .git-tag {display:none}
+.tools button {display:grid;place-items:center;width:34px;height:34px;border:1px solid #8193a3;border-radius:7px;padding:0;color:white;background:transparent}
+.tools button[aria-pressed="true"] {background:#dbeaf5;color:#182532}
+.nowrap table {table-layout:auto;width:max-content;min-width:100%}
+.nowrap td {white-space:pre;overflow-wrap:normal}
+.counts {white-space:nowrap;font-variant-numeric:tabular-nums}
+.counts .plus {color:#176135}
+.counts .minus {color:#a52b32}
+
+.bridge-col {width:28px}
+td.bridge {position:relative;width:28px;min-width:28px;padding:0;background:#f3f5f7}
+.bridge svg {position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.insertion path {fill:#bcebc9;stroke:#6db584}
+.deletion path {fill:#f6ccca;stroke:#cb8b88}
+.bridge path {stroke-width:1px;vector-effect:non-scaling-stroke}
+td.bridge.changed {background:linear-gradient(90deg,#ffebe9,#dafbe1)}
+@media(max-width:700px){.bridge-col,td.bridge {width:16px;min-width:16px}}
+td.hunk {position:relative;padding:2px 54px;text-align:center;white-space:normal;overflow-wrap:anywhere}
+.fold {position:absolute;right:4px;top:50%;transform:translateY(-50%);display:flex;gap:3px}
+.fold button {width:22px;height:18px;display:grid;place-items:center;padding:0;border:1px solid #8ca6ba;border-radius:5px;background:#edf5fb;color:#315875}
+.fold button:hover,.fold button:focus-visible,.fold button[aria-expanded="true"] {background:#cde4f5}
+.fold svg {fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+.syntax mark {color:inherit;border-radius:2px}
+.syntax .del mark {background:#ffb8b0}
+.syntax .add mark {background:#97e5a9}
+.branch-state {display:inline-grid;place-items:center;vertical-align:middle;width:1.15em;height:1.15em;margin-right:.3em;border-radius:2px;background:#355a7a;color:white;font-weight:bold;line-height:1}
