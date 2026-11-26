@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import errno
+import json
 import re
 import secrets
 import shlex
@@ -25,11 +26,12 @@ from pygments.lexers import get_lexer_by_name
 parser = argparse.ArgumentParser(
     description="Open a local Git working tree in a browser-based diff viewer.",
     formatter_class=argparse.RawDescriptionHelpFormatter,
-    usage="%(prog)s [--listen HOST:PORT] [--path PATH] [REPO] [-- GIT_DIFF_ARGS...]")
+    usage="%(prog)s [--listen HOST:PORT] [--path PATH] [--comments FILE] [REPO] [-- GIT_DIFF_ARGS...]")
 parser.add_argument("repo", nargs="?", default=".", help="Git working tree (default: current directory)")
 parser.add_argument("--listen", metavar="HOST:PORT", default="127.0.0.1:8080",
                     help="listen address (default: %(default)s), e.g. [::1]:8080")
 parser.add_argument("--path", help="Limit history to a repository-relative file or directory")
+parser.add_argument("--comments", metavar="FILE", type=Path, help="load inline review comments from a JSON array")
 parser.add_argument("--agents", action="store_true", help="print the agent launch and linking guide, then exit")
 parser.epilog = """Examples:
   webdiff                                  Browse the current working tree
@@ -57,9 +59,49 @@ if args.agents:
    Commit:       URL?commit=FULL_SHA (resolve with git rev-parse --verify REV^{commit})
    Custom diff:  URL?commit=custom (start with the requested comparison)
    History:      URL
+   To annotate the review, write a UTF-8 JSON array and pass --comments FILE
+   before the git diff separator. Example record:
+   {"commit":"working","path":"src/clock.go","side":"new","line":12,"end_line":16,"text":"Check the zero case."}
+   Use working, custom, or the full commit hash. Use old for deleted lines and
+   new for added lines. Line numbers are 1-based in the corresponding file version.
+   For a block, set line to its first line and end_line to its last (inclusive).
+   Use the smallest range that explains the finding. Omit end_line for a single line.
+   Optionally add a short "title" stating the finding; put the explanation in "text".
+   Start a separate instance for a new comments file.
 4. Verify that the target URL returns HTTP 200, then give the user a clickable
    link. Leave the instance running for review. The toolbar power button stops it.""")
     sys.exit(0)
+def load_comments(path):
+    by_file = {}
+    records = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(records, list):
+        raise ValueError("expected an array")
+    for index, record in enumerate(records, 1):
+        if not isinstance(record, dict) or not all(isinstance(record.get(key), str)
+                for key in ("commit", "path", "side", "text")):
+            raise ValueError(f"comment {index}: expected commit, path, side and text strings")
+        commit, filename, side, text = (record[k] for k in ("commit", "path", "side", "text"))
+        line = record.get("line")
+        if commit not in ("working", "custom") and not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+            raise ValueError(f"comment {index}: expected working, custom or a full commit hash")
+        if side not in ("old", "new") or type(line) is not int or line < 1 or not filename or not text.strip():
+            raise ValueError(f"comment {index}: expected a path, old/new side, positive line and nonempty text")
+        end = record.get("end_line", line)
+        if type(end) is not int or end < line:
+            raise ValueError(f"comment {index}: end_line must be an integer >= line")
+        title = record.get("title", "")
+        if not isinstance(title, str):
+            raise ValueError(f"comment {index}: expected title to be a string")
+        anchors = by_file.setdefault((commit, filename), {})
+        anchors.setdefault((side, line), []).append((title.strip(), text, end))
+    return by_file
+
+
+try:
+    comments = load_comments(args.comments) if args.comments else {}
+except (ValueError, OSError) as error:
+    parser.error(f"--comments: {error}")
+
 address = re.fullmatch(r"(\[[^\[\]\s]+\]|[^:/?#@\[\]\s]+):([0-9]{1,5})", args.listen)
 if not address or int(address[2]) > 65535:
     parser.error("--listen expects HOST:PORT or [IPv6]:PORT")
@@ -221,7 +263,13 @@ def replacement_pairs(removed, added):
             j += 1
 
 
-def split_patch(raw, filename, requested_gap=None):
+def split_patch(raw, filename, commit, requested_gap=None):
+    anchors = comments.get((commit, filename), {})
+    spans = {side: [] for side in ("old", "new")}
+    for (side, start), notes in anchors.items():
+        last = max(end for _, _, end in notes)
+        if last > start:
+            spans[side].append((start, last))
     before, after = highlighted_versions(raw, filename)
     rows = []
     removed, added = [], []
@@ -234,18 +282,42 @@ def split_patch(raw, filename, requested_gap=None):
         functions = [cpp_functions(oid) for oid in blobs.groups()]
     headers = []
 
+    note_rows = []
+
     def cell(number, text, version, kind="", ranges=(), note=""):
         content = version[number - 1] if 0 < number <= len(version) else escape(text)
         if ranges:
             content = mark_changes(content, ranges)
-        return f'<td class="{kind}"><small>{number}</small>{content}{note}</td>'
+        side = "old" if version is before else "new"
+        if any(start <= number <= end for start, end in spans[side]):
+            kind = (kind + " note-range").strip()
+        notes = anchors.get((side, number), ())
+        gutter = str(number)
+        if notes:
+            target = f"notes-{side}-{number}"
+            hint = escape(notes[0][0] or notes[0][1][:120])
+            gutter = (f'<button class="note-toggle" aria-controls="{target}" aria-expanded="false" '
+                      f'aria-label="Line {number}: {len(notes)} comments" title="{hint}">{number}</button>')
+            parts = []
+            for title, body, end in notes:
+                heading = f'<strong>{escape(title)}</strong>' if title else ""
+                lines = f'<span class="note-location">Lines {number}-{end}</span>' if end > number else ""
+                parts.append(f'<div>{lines}{heading}{escape(body)}</div>')
+            note_rows.append(f'<tr class="note-row"><td colspan="3"><aside class="line-notes" '
+                             f'id="{target}" hidden>{"".join(parts)}</aside></td></tr>')
+        return f'<td class="{kind}"><small>{gutter}</small>{content}{note}</td>'
 
     old = new = 1
     context_rows = None
 
+    def code_row(left, bridge, right):
+        html = f"<tr>{left}{bridge}{right}</tr>" + "".join(note_rows)
+        note_rows.clear()
+        return html
+
     def unchanged(old_number, new_number, text=""):
-        return ("<tr>" + cell(old_number, text, before) +
-                '<td class="bridge" aria-hidden="true"></td>' + cell(new_number, text, after) + "</tr>")
+        return code_row(cell(old_number, text, before), '<td class="bridge" aria-hidden="true"></td>',
+                        cell(new_number, text, after))
 
     def gap(length, trailing=False):
         nonlocal context_rows
@@ -255,14 +327,21 @@ def split_patch(raw, filename, requested_gap=None):
             context_rows = "".join(unchanged(old + i, new + i) for i in range(length))
         label = f'{length} unchanged {"line" if length == 1 else "lines"}'
         rows.append(f'<tr hidden id="gap-{old}"></tr>')
+        annotated = any(start <= line < start + length for side, line in anchors
+                        for start in [old if side == "old" else new])
+        marker = " data-annotated" if annotated else ""
         direction = "below" if trailing else "above"
         arrow = "m3 5 5 5 5-5" if trailing else "m3 11 5-5 5 5"
-        return (f'<button data-gap="{old}" aria-expanded="false" aria-label="{label} {direction}" '
+        return (f'<button data-gap="{old}"{marker} aria-expanded="false" aria-label="{label} {direction}" '
                 f'title="{label} {direction}"><svg width="12" height="12" viewBox="0 0 16 16" '
                 f'aria-hidden="true"><path d="{arrow}"/></svg></button>')
 
     def render_run(left_lines, right_lines):
         paired = min(len(left_lines), len(right_lines))
+        # A rowspan cannot cross a full-width note. Slice the same connector
+        # across individual code rows when a note interrupts this run.
+        sliced = any((side, line[0]) in anchors for side, group in
+                     (("old", left_lines), ("new", right_lines)) for line in group)
         for i, (left, right) in enumerate(zip_longest(left_lines, right_lines)):
             left_ranges, right_ranges = [], []
             if left and right:
@@ -274,21 +353,22 @@ def split_patch(raw, filename, requested_gap=None):
                             left_ranges.append((a, b))
                         if c < d:
                             right_ranges.append((c, d))
-            left = cell(left[0], left[1], before, "del", left_ranges, left[2]) if left else "<td></td>"
+            left = cell(left[0], left[1], before, "del", left_ranges, left[2]) if left else '<td class="add"></td>'
             right = cell(right[0], right[1], after, "add", right_ranges, right[2]) if right else "<td></td>"
             bridge = ""
             if i == 0 and paired:
                 bridge = f'<td aria-hidden="true" class="bridge changed" rowspan="{paired}"></td>'
-            elif i == paired:
+            elif not paired and (i == 0 or sliced):
                 insertion = bool(right_lines)
                 shape = ("M0 0 H32 V100 C14 100 18 0 0 0Z" if insertion else
                          "M0 0 H32 C14 0 18 100 0 100Z")
                 kind = "insertion" if insertion else "deletion"
                 height = max(len(left_lines), len(right_lines))
-                bridge = (f'<td aria-hidden="true" class="bridge {kind}" rowspan="{height}">'
-                          f'<svg viewBox="0 0 32 100" preserveAspectRatio="none">'
+                y, step = (100 * i / height, 100 / height) if sliced else (0, 100)
+                bridge = (f'<td aria-hidden="true" class="bridge {kind}" rowspan="{1 if sliced else height}">'
+                          f'<svg viewBox="0 {y} 32 {step}" preserveAspectRatio="none">'
                           f'<path d="{shape}"/></svg></td>')
-            rows.append(f"<tr>{left}{bridge}{right}</tr>")
+            rows.append(code_row(left, bridge, right))
 
     def flush():
         old_start = new_start = 0
@@ -363,7 +443,7 @@ DIFF = ["diff-tree", "--root", "--diff-merges=first-parent", "--no-commit-id", "
 
 def file_patch(sha, path, requested_gap=None):
     raw = git(*DIFF, "--full-index", "-p", sha, "--", path)
-    return split_patch(raw, path.decode(errors="replace"), requested_gap)
+    return split_patch(raw, path.decode(errors="replace"), sha, requested_gap)
 
 
 def changed_files(sha):
@@ -399,12 +479,20 @@ def format_counts(counts):
             f'<span class="minus">-{deleted}</span></span>')
 
 
+def comment_badge(commit, path):
+    count = sum(map(len, comments.get((commit, path), {}).values()))
+    if not count:
+        return ""
+    label = f'{count} {"comment" if count == 1 else "comments"}'
+    return f' <span class="comment-count" aria-label="{label}" title="{label}">{count}</span>'
+
+
 def file_links(entries, sha, offset, selected_index=None):
     links = []
     by_path, _ = line_stats(sha)
     for index, (status, path) in enumerate(entries):
         label = f'<b>{escape(status.decode())}</b> {escape(path.decode(errors="replace"))}'
-        label += " " + format_counts(by_path[path])
+        label += " " + format_counts(by_path[path]) + comment_badge(sha, path.decode(errors="replace"))
         links.append(link(label, index == selected_index, offset=offset, commit=sha, file=index))
     return "".join(links) or "<small>No changed files</small>"
 
@@ -475,7 +563,7 @@ custom = custom_comparison() if custom_args is not None else None
 
 
 def comparison_links(names, key, offset, selected=None):
-    return "".join(link(escape(name), i == selected, commit=key, file=i, offset=offset)
+    return "".join(link(escape(name) + comment_badge(key, name), i == selected, commit=key, file=i, offset=offset)
                    for i, name in enumerate(names)) or "<small>No changed files</small>"
 
 
@@ -536,7 +624,7 @@ def render(query):
                 raw, standard = working_patch(base, entries[index]), True
             else:
                 _, raw, standard = custom[index]
-            patch = (split_patch(raw, filename) if standard else
+            patch = (split_patch(raw, filename, selected) if standard else
                      f'<tr><td colspan="3">{escape(raw.decode(errors="replace"))}</td></tr>')
     elif selected:
         if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", selected):
@@ -607,6 +695,9 @@ def render(query):
 <button id="wrap" aria-controls="diff" aria-pressed="true" aria-label="Word wrap" title="Word wrap">
 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"
 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18M3 10h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 15h5"/></svg></button>
+<button id="comments" aria-controls="diff" aria-pressed="false" aria-label="Show all comments" title="Show all comments">
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+<path d="M4 4h16v12H9l-5 4zM8 8h8M8 12h6"/></svg></button>
 <button id="shutdown" title="Stop Webdiff" aria-label="Stop Webdiff"><svg width="20" height="20" viewBox="0 0 24 24"
 fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
 <path d="M12 2v10M7.2 5.6a8 8 0 1 0 9.6 0"/></svg></button></div></header>
@@ -648,9 +739,39 @@ tags.onclick = () => {{
 }};
 const wrap = document.querySelector('#wrap');
 const diff = document.querySelector('#diff');
+const commentsButton = document.querySelector('#comments');
+function setNote(note, open) {{
+  document.getElementById(note.getAttribute('aria-controls')).hidden = !open;
+  note.setAttribute('aria-expanded', String(open));
+}}
+function syncComments() {{
+  const notes = [...diff.querySelectorAll('.note-toggle')];
+  const folded = diff.querySelector('[data-annotated][aria-expanded="false"]');
+  const allOpen = notes.length > 0 && !folded && notes.every(n => n.getAttribute('aria-expanded') === 'true');
+  commentsButton.disabled = !notes.length && !folded;
+  commentsButton.setAttribute('aria-pressed', String(allOpen));
+  commentsButton.title = allOpen ? 'Hide all comments' : 'Show all comments';
+  commentsButton.setAttribute('aria-label', commentsButton.title);
+}}
+syncComments();
+commentsButton.onclick = async () => {{
+  const open = commentsButton.getAttribute('aria-pressed') !== 'true';
+  commentsButton.disabled = true;
+  if (open) {{
+    for (const gap of diff.querySelectorAll('[data-annotated][aria-expanded="false"]'))
+      await toggleGap(gap);
+  }}
+  for (const note of diff.querySelectorAll('.note-toggle')) setNote(note, open);
+  syncComments();
+}};
 diff.addEventListener('click', async e => {{
-  const button = e.target.closest('button[data-gap]');
-  if (!button || button.disabled) return;
+  const note = e.target.closest('.note-toggle');
+  if (note) setNote(note, note.getAttribute('aria-expanded') !== 'true');
+  const gap = e.target.closest('button[data-gap]');
+  if (gap && !gap.disabled) await toggleGap(gap);
+  if (note || gap) syncComments();
+}});
+async function toggleGap(button) {{
   const key = button.dataset.gap;
   const expanded = button.getAttribute('aria-expanded') === 'true';
   const row = document.getElementById('gap-' + key);
@@ -674,7 +795,7 @@ diff.addEventListener('click', async e => {{
     item.hidden = expanded;
   button.title = button.getAttribute('aria-label');
   button.setAttribute('aria-expanded', String(!expanded));
-}});
+}}
 function setWrap(enabled) {{
   diff.classList.toggle('nowrap', !enabled);
   wrap.setAttribute('aria-pressed', String(enabled));
@@ -806,10 +927,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not 0 <= index < len(entries):
                         raise ValueError
                     entry = entries[index]
-                    page = split_patch(working_patch(base, entry), entry[1].decode(errors="replace"), gap).encode()
+                    page = split_patch(working_patch(base, entry), entry[1].decode(errors="replace"), sha, gap).encode()
                 elif sha == "custom" and custom is not None and 0 <= index < len(custom):
                     filename, raw, _ = custom[index]
-                    page = split_patch(raw, filename, gap).encode()
+                    page = split_patch(raw, filename, sha, gap).encode()
                 else:
                     entries = changed_files(sha)
                     if not 0 <= index < len(entries):

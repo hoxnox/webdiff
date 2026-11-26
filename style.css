@@ -88,3 +88,18 @@ td.hunk {position:relative;padding:2px 54px;text-align:center;white-space:normal
 .syntax .del mark {background:#ffb8b0}
 .syntax .add mark {background:#97e5a9}
 .branch-state {display:inline-grid;place-items:center;vertical-align:middle;width:1.15em;height:1.15em;margin-right:.3em;border-radius:2px;background:#355a7a;color:white;font-weight:bold;line-height:1}
+.note-toggle,.comment-count {color:#23517c;background:#dfedfc;border:1px solid #9bbad7;border-radius:4px}
+.note-toggle {font:inherit;line-height:1;padding:0 2px;min-width:100%;text-align:right;box-sizing:border-box}
+.note-toggle:hover,.note-toggle[aria-expanded="true"] {background:#28577f;color:white}
+.note-row:has(.line-notes[hidden]) {display:none}
+.note-row td {padding:0}
+.line-notes {margin:0;padding-left:9px;border-left:2px solid #8faec9;color:#23394b;background:#f4f8fc;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.45 system-ui,sans-serif}
+.line-notes div {padding:5px 8px 5px 0}
+.line-notes div + div {border-top:1px solid #ccdae5}
+.line-notes strong {display:block}
+.comment-count {padding:0 4px;font-size:.85em}
+
+.syntax .note-range {box-shadow:inset 3px 0 #7099bf}
+.note-location {display:block;font:12px/1.5 monospace;color:#47647d}
+
+#comments:disabled {opacity:.4;cursor:default}
