@@ -92,14 +92,25 @@ td.hunk {position:relative;padding:2px 54px;text-align:center;white-space:normal
 .note-toggle {font:inherit;line-height:1;padding:0 2px;min-width:100%;text-align:right;box-sizing:border-box}
 .note-toggle:hover,.note-toggle[aria-expanded="true"] {background:#28577f;color:white}
 .note-row:has(.line-notes[hidden]) {display:none}
-.note-row td {padding:0}
-.line-notes {margin:0;padding-left:9px;border-left:2px solid #8faec9;color:#23394b;background:#f4f8fc;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.45 system-ui,sans-serif}
-.line-notes div {padding:5px 8px 5px 0}
-.line-notes div + div {border-top:1px solid #ccdae5}
-.line-notes strong {display:block}
+.note-row td {padding:3px 6px;background:white}
+.line-notes {inline-size:fit-content;max-inline-size:min(100%,calc(88ch + 26px));margin-inline:auto;padding:2px 12px;border:1px solid #adc6dc;border-radius:9px;color:#23394b;background:#f4f8fc;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.45 system-ui,sans-serif}
+.line-notes > div {padding:5px 0}
+.line-notes > div + div {border-top:1px solid #ccdae5}
+.line-notes > div > strong {display:block}
+.note-body {white-space:normal}
+.note-body :is(p,ul,ol,pre,blockquote) {margin:.35em 0}
+.note-body > :first-child {margin-top:0}
+.note-body > :last-child {margin-bottom:0}
+.note-body :is(ol,ul) {padding-inline-start:1.5em}
+.note-body code {font:0.92em "Source Code Pro",monospace;background:#e5edf4;border-radius:3px;padding:0 .25em}
+.note-body pre {background:#e5edf4;padding:.5em;overflow:auto;white-space:pre-wrap}
+.note-body pre code {padding:0}
+.note-body a {display:inline;color:#23517c;padding:0;text-decoration:underline}
 .comment-count {padding:0 4px;font-size:.85em}
 
 .syntax .note-range {box-shadow:inset 3px 0 #7099bf}
 .note-location {display:block;font:12px/1.5 monospace;color:#47647d}
 
 #comments:disabled {opacity:.4;cursor:default}
+
+#idle-clock {align-self:center;min-inline-size:8ch;flex:none;text-align:right;white-space:nowrap;color:#b6c5d2;font-size:12px;font-variant-numeric:tabular-nums}

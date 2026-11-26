@@ -15,28 +15,36 @@ from functools import lru_cache
 from html import escape, unescape
 from itertools import zip_longest
 from pathlib import Path
+from threading import Condition, Thread
+from time import monotonic
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from markdown_it import MarkdownIt
 from pygments import highlight
 from cpp_stdlib import CppStdlibFilter
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import get_lexer_by_name
 
+comment_markdown = MarkdownIt("commonmark", {"html": False, "breaks": True}).disable("image")
+
 parser = argparse.ArgumentParser(
     description="Open a local Git working tree in a browser-based diff viewer.",
     formatter_class=argparse.RawDescriptionHelpFormatter,
-    usage="%(prog)s [--listen HOST:PORT] [--path PATH] [--comments FILE] [REPO] [-- GIT_DIFF_ARGS...]")
+    usage="%(prog)s [--listen HOST:PORT] [--timeout SECONDS] [--path PATH] [--comments FILE] [REPO] [-- GIT_DIFF_ARGS...]")
 parser.add_argument("repo", nargs="?", default=".", help="Git working tree (default: current directory)")
 parser.add_argument("--listen", metavar="HOST:PORT", default="127.0.0.1:8080",
                     help="listen address (default: %(default)s), e.g. [::1]:8080")
+parser.add_argument("--timeout", metavar="SECONDS", type=int, default=3600,
+                    help="stop after this many seconds without an HTTP request (default: 3600; 0: run indefinitely)")
 parser.add_argument("--path", help="Limit history to a repository-relative file or directory")
-parser.add_argument("--comments", metavar="FILE", type=Path, help="load inline review comments from a JSON array")
+parser.add_argument("--comments", metavar="FILE", type=Path, help="load Markdown review comments from a JSON array")
 parser.add_argument("--agents", action="store_true", help="print the agent launch and linking guide, then exit")
 parser.epilog = """Examples:
   webdiff                                  Browse the current working tree
   webdiff ~/project --path src             Limit history to src
   webdiff ~/project --listen 10.43.0.8:0    Use a free port on this local interface
+  webdiff ~/project --timeout 0            Run until stopped manually
   webdiff ~/project -- --cached            Show staged changes
   webdiff ~/project -- main...HEAD -- src  Compare revisions under src
 
@@ -52,6 +60,8 @@ if args.agents:
    interface address (ip -4 -brief addr). Reuse an existing instance only if
    it serves the requested repository and comparison.
 2. Run webdiff REPO --listen HOST:0 in a persistent session such as tmux.
+   Each HTTP request resets the idle timeout (default: 3600 seconds). Set --timeout
+   SECONDS before the diff separator, or use --timeout 0 to run indefinitely.
    For custom comparisons append -- followed by individual git diff arguments.
    Port 0 asks the OS for a free port. Read the actual URL from the startup line.
 3. Link directly to the requested view:
@@ -61,16 +71,22 @@ if args.agents:
    History:      URL
    To annotate the review, write a UTF-8 JSON array and pass --comments FILE
    before the git diff separator. Example record:
-   {"commit":"working","path":"src/clock.go","side":"new","line":12,"end_line":16,"text":"Check the zero case."}
+   {"commit":"working","path":"src/clock.go","side":"new","line":12,"end_line":16,"text":"**Regression test:** call `Describe(-1)`."}
    Use working, custom, or the full commit hash. Use old for deleted lines and
    new for added lines. Line numbers are 1-based in the corresponding file version.
    For a block, set line to its first line and end_line to its last (inclusive).
    Use the smallest range that explains the finding. Omit end_line for a single line.
    Optionally add a short "title" stating the finding; put the explanation in "text".
+   Write basic Markdown in "text": emphasis, inline code, fenced code blocks, lists and links.
+   Keep "title" plain text. Use JSON newline escapes for lists and code blocks.
    Start a separate instance for a new comments file.
 4. Verify that the target URL returns HTTP 200, then give the user a clickable
    link. Leave the instance running for review. The toolbar power button stops it.""")
     sys.exit(0)
+if args.timeout < 0:
+    parser.error("--timeout must be zero or a positive number of seconds")
+
+
 def load_comments(path):
     by_file = {}
     records = json.loads(path.read_text(encoding="utf-8"))
@@ -302,7 +318,7 @@ def split_patch(raw, filename, commit, requested_gap=None):
             for title, body, end in notes:
                 heading = f'<strong>{escape(title)}</strong>' if title else ""
                 lines = f'<span class="note-location">Lines {number}-{end}</span>' if end > number else ""
-                parts.append(f'<div>{lines}{heading}{escape(body)}</div>')
+                parts.append(f'<div>{lines}{heading}<div class="note-body">{comment_markdown.render(body)}</div></div>')
             note_rows.append(f'<tr class="note-row"><td colspan="3"><aside class="line-notes" '
                              f'id="{target}" hidden>{"".join(parts)}</aside></td></tr>')
         return f'<td class="{kind}"><small>{gutter}</small>{content}{note}</td>'
@@ -311,7 +327,7 @@ def split_patch(raw, filename, commit, requested_gap=None):
     context_rows = None
 
     def code_row(left, bridge, right):
-        html = f"<tr>{left}{bridge}{right}</tr>" + "".join(note_rows)
+        html = "".join(note_rows) + f"<tr>{left}{bridge}{right}</tr>"
         note_rows.clear()
         return html
 
@@ -698,6 +714,7 @@ stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h
 <button id="comments" aria-controls="diff" aria-pressed="false" aria-label="Show all comments" title="Show all comments">
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
 <path d="M4 4h16v12H9l-5 4zM8 8h8M8 12h6"/></svg></button>
+{'<span id="idle-clock" role="timer" aria-label="Time until idle shutdown" title="Time until idle shutdown"></span>' if args.timeout else ''}
 <button id="shutdown" title="Stop Webdiff" aria-label="Stop Webdiff"><svg width="20" height="20" viewBox="0 0 24 24"
 fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
 <path d="M12 2v10M7.2 5.6a8 8 0 1 0 9.6 0"/></svg></button></div></header>
@@ -712,6 +729,30 @@ fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria
 <pre id="commit-body"></pre></dialog>
 <template id="current-message">{escape(descriptions.get(selected, ""))}</template>
 <script>
+const idleClock = document.querySelector('#idle-clock');
+if (idleClock) {{
+  let deadline = Date.now() + {args.timeout} * 1000;
+  function paintClock() {{
+    const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    const parts = [Math.floor(seconds / 60), seconds % 60];
+    if (seconds >= 3600) parts.splice(0, 1, Math.floor(seconds / 3600), parts[0] % 60);
+    idleClock.textContent = parts.map((v, i) => i ? String(v).padStart(2, '0') : v).join(':');
+  }}
+  paintClock();
+  const tick = setInterval(paintClock, 1000);
+  const stream = new EventSource('/idle-events');
+  stream.onmessage = event => {{
+    deadline = Date.now() + Number(event.data);
+    paintClock();
+  }};
+  stream.onerror = () => {{
+    if (Date.now() >= deadline) {{
+      stream.close();
+      clearInterval(tick);
+      paintClock();
+    }}
+  }};
+}}
 const shutdown = document.querySelector('#shutdown');
 shutdown.onclick = async () => {{
   shutdown.disabled = true;
@@ -890,6 +931,12 @@ document.addEventListener('keydown', e => {{
 
 
 class Handler(BaseHTTPRequestHandler):
+    def parse_request(self):
+        valid = super().parse_request()
+        if valid and self.path != "/idle-events":
+            self.server.record_request()
+        return valid
+
     def do_POST(self):
         if self.path != "/shutdown":
             self.send_error(404)
@@ -902,8 +949,33 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
         self.server.shutdown()
 
+    def idle_events(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        previous = None
+        try:
+            while True:
+                with self.server.activity:
+                    self.server.activity.wait_for(
+                        lambda: self.server.stopping or self.server.last_request != previous, timeout=15)
+                    if self.server.stopping:
+                        return
+                    latest = self.server.last_request
+                    remaining = max(0, args.timeout - (monotonic() - latest))
+                event = f"data: {int(remaining * 1000)}" if latest != previous else ": heartbeat"
+                self.wfile.write((event + "\n\n").encode())
+                self.wfile.flush()
+                previous = latest
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
     def do_GET(self):
         request = urlsplit(self.path)
+        if self.path == "/idle-events" and args.timeout:
+            self.idle_events()
+            return
         if request.path == "/source-code-pro.woff2":
             font = Path(__file__).with_name("source-code-pro.woff2").read_bytes()
             self.send_response(200)
@@ -963,6 +1035,23 @@ class Server(ThreadingHTTPServer):
     address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
 
 
+    def record_request(self):
+        with self.activity:
+            self.last_request = monotonic()
+            self.activity.notify_all()
+
+    def stop_when_idle(self):
+        with self.activity:
+            while not self.stopping:
+                elapsed = monotonic() - self.last_request
+                if elapsed >= args.timeout:
+                    break
+                self.activity.wait(min(args.timeout - elapsed, 86400))
+            if self.stopping:
+                return
+        self.shutdown()
+
+
 try:
     server = Server((host, port), Handler)
 except OSError as error:
@@ -972,8 +1061,17 @@ except OSError as error:
     parser.exit(1, f"webdiff: cannot listen on {args.listen}: {reason}\n")
 
 with server:
+    server.activity = Condition()
+    server.last_request = monotonic()
+    server.stopping = False
+    if args.timeout:
+        Thread(target=server.stop_when_idle, daemon=True).start()
     print(f"Serving {repo} at http://{address[1]}:{server.server_port}/", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        with server.activity:
+            server.stopping = True
+            server.activity.notify_all()

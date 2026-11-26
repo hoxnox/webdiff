@@ -4,11 +4,11 @@ Browse a local Git repository in a split diff inspired by Neovim's `:DiffviewFil
 
 ![Side-by-side diff of clock.go with an expanded review comment on lines 9-11 above the commit graph](docs/screenshots/history.png)
 
-Both screenshots use a fictional repository called `lunar-clock`. In the example above, the green connector shows where the new block fits. The open comment on lines 9-11 suggests a regression test for the night before the reference epoch.
+Both screenshots use a fictional repository called `lunar-clock`. In the example above, the green connector shows where the new block fits. The open Markdown comment on lines 9-11 lists regression cases for the cycle boundary.
 
 ## Getting started
 
-Install Git and Python 3.9 or later. From the Webdiff directory, create a virtual environment and install Pygments. Universal Ctags is optional and adds C++ function names to hunk headers.
+Install Git and Python 3.9 or later. From the Webdiff directory, create a virtual environment and install the dependencies. Universal Ctags is optional and adds C++ function names to hunk headers.
 
 ```sh
 python3 -m venv .venv
@@ -24,6 +24,14 @@ Open `http://127.0.0.1:8080`. If you omit the repository path, Webdiff uses the 
 
 Run `webdiff --help` for CLI examples or `webdiff --agents` for the agent launch and linking guide. The power button at the far right stops the running instance.
 
+The server stops after one hour without an HTTP request. A countdown beside the power button shows the remaining idle time. Requests from any tab reset the timer; watching the countdown does not. To allow two hours of inactivity:
+
+```sh
+.venv/bin/python webdiff /path/to/repo --timeout 7200
+```
+
+Use `--timeout 0` to keep it running until you stop it manually.
+
 ## Agent setup
 
 Copy this block into your repository's `AGENTS.md` or `CLAUDE.md`. For a personal Codex default across repositories, use `~/.codex/AGENTS.md`. Adjust the executable path and LAN subnet for your installation.
@@ -33,7 +41,8 @@ Copy this block into your repository's `AGENTS.md` or `CLAUDE.md`. For a persona
 
 - When I ask to see a diff, a commit, or what changed, open that comparison in Webdiff even if I do not mention Webdiff by name.
 - Run `~/devel/webdiff/webdiff --agents` for the launch syntax and direct links. Reuse a matching instance or start one in a persistent session on the serving host's actual 10.43 address. Use port 0 to pick a free port and read the URL from the startup output.
-- When I ask for inline review comments, write the findings to a JSON file and pass it with `--comments FILE`. Use `line` for a single line and add an inclusive `end_line` for a block.
+- When I ask for inline review comments, write the findings to a JSON file and pass it with `--comments FILE`. Use `line` for a single line and add an inclusive `end_line` for a block. Use basic Markdown in the JSON `text` field for emphasis, inline code, lists, fenced code blocks, and links. Keep `title` plain text.
+- Webdiff stops after one hour without an HTTP request by default. Each request resets the timer. For another idle timeout, pass `--timeout SECONDS` before the Git diff separator. Use `--timeout 0` when I ask to keep the server running indefinitely.
 - Verify that the direct URL opens the requested comparison, include the clickable link in your reply, and leave the server running for review.
 ```
 
@@ -70,16 +79,18 @@ Webdiff runs the custom comparison at startup. Patches appear side by side. Othe
 
 ## Inline review comments
 
-Start Webdiff with `--comments FILE` to display an agent's review beside the code. The file is a UTF-8 JSON array. For example, save the following as `review.json`:
+Start Webdiff with `--comments FILE` to display an agent's review beside the code. The file is a UTF-8 JSON array. Use basic Markdown in the JSON `text` field for emphasis, inline code, lists, fenced code blocks, and links. Keep `title` plain text. Use `\n` for line breaks in JSON. For example, save the following as `review.json`:
 
 ```json
 [
   {
     "commit": "working",
-    "path": "src/clock.go",
+    "path": "clock.go",
     "side": "new",
-    "line": 12,
-    "text": "What happens when the observation predates the epoch?"
+    "line": 9,
+    "end_line": 11,
+    "title": "Cover the cycle boundary",
+    "text": "**Regression cases** for `Describe`:\n\n- `Describe(-1)` should return `night 28: waning`.\n- `Describe(29)` should return `night 0: waxing`."
   }
 ]
 ```
@@ -94,4 +105,4 @@ Use the speech-bubble toolbar button to show or hide all comments in the current
 
 Annotated files show a comment count in the history panel. Click a highlighted line number to read its notes or click again to collapse them. Add an optional `"title"` string to state a short finding above the explanation.
 
-For a block comment, set `line` to the first source line and `end_line` to the last, inclusive. For example, `"line": 12, "end_line": 16` covers five lines on the specified side. A gutter bar marks the range. Click the first line number to read the comment. Omit `end_line` for single-line notes.
+For a block comment, set `line` to the first source line and `end_line` to the last, inclusive. For example, `"line": 12, "end_line": 16` covers five lines on the specified side. A gutter bar marks the range. Click the first line number to open the comment above the block. Omit `end_line` for single-line notes.
