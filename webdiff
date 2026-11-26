@@ -583,6 +583,45 @@ def comparison_links(names, key, offset, selected=None):
                    for i, name in enumerate(names)) or "<small>No changed files</small>"
 
 
+def file_view(selected, query, offset=0, include_links=False):
+    index = 0
+    filename = ""
+    files = ""
+    if selected == "working" or (selected == "custom" and custom is not None):
+        index = int(query.get("file", 0))
+        if selected == "working":
+            base, entries = working_entries()
+            names = [path.decode(errors="replace") for _, path in entries]
+        else:
+            names = [name for name, _, _ in custom]
+        if not 0 <= index < max(1, len(names)):
+            raise ValueError
+        if include_links:
+            files = comparison_links(names, selected, offset, index)
+        if names:
+            filename = names[index]
+            if selected == "working":
+                raw, standard = working_patch(base, entries[index]), True
+            else:
+                _, raw, standard = custom[index]
+            patch = (split_patch(raw, filename, selected) if standard else
+                     f'<tr><td colspan="3">{escape(raw.decode(errors="replace"))}</td></tr>')
+    elif selected:
+        if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", selected):
+            raise ValueError
+        entries = changed_files(selected)
+        index = int(query.get("file", 0))
+        if not 0 <= index < max(1, len(entries)):
+            raise ValueError
+        if include_links:
+            files = file_links(entries, selected, offset, index)
+        if entries:
+            path = entries[index][1]
+            filename = path.decode(errors="replace")
+            patch = file_patch(selected, path)
+    return index, filename, files, patch
+
+
 def render(query):
     offset = int(query.get("offset", 0))
     if not 0 <= offset <= 2147483647:
@@ -621,40 +660,7 @@ def render(query):
         for message in messages.decode(errors="replace").split("\0"):
             if message:
                 descriptions[message.partition("\n")[0]] = message
-    index = 0
-    filename = ""
-    files = ""
-    if special:
-        index = int(query.get("file", 0))
-        if selected == "working":
-            base, entries = working_entries()
-            names = [path.decode(errors="replace") for _, path in entries]
-        else:
-            names = [name for name, _, _ in custom]
-        if not 0 <= index < max(1, len(names)):
-            raise ValueError
-        files = comparison_links(names, selected, offset, index)
-        if names:
-            filename = names[index]
-            if selected == "working":
-                raw, standard = working_patch(base, entries[index]), True
-            else:
-                _, raw, standard = custom[index]
-            patch = (split_patch(raw, filename, selected) if standard else
-                     f'<tr><td colspan="3">{escape(raw.decode(errors="replace"))}</td></tr>')
-    elif selected:
-        if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", selected):
-            raise ValueError
-        entries = changed_files(selected)
-        index = int(query.get("file", 0))
-        if not 0 <= index < max(1, len(entries)):
-            raise ValueError
-        files = file_links(entries, selected, offset, index)
-        if entries:
-            path = entries[index][1]
-            filename = path.decode(errors="replace")
-            patch = file_patch(selected, path)
-
+    index, filename, files, patch = file_view(selected, query, offset, include_links=True)
     icons = upstream_icons()
     history = []
     special_rows = [("working", "Uncommitted changes")]
@@ -780,6 +786,7 @@ tags.onclick = () => {{
 }};
 const wrap = document.querySelector('#wrap');
 const diff = document.querySelector('#diff');
+let revision = '{selected}', fileIndex = {index};
 const commentsButton = document.querySelector('#comments');
 function setNote(note, open) {{
   document.getElementById(note.getAttribute('aria-controls')).hidden = !open;
@@ -819,7 +826,7 @@ async function toggleGap(button) {{
   if (!button.dataset.loaded) {{
     button.disabled = true;
     try {{
-      const params = new URLSearchParams({{commit:'{selected}', file:{index}, gap:key}});
+      const params = new URLSearchParams({{commit:revision, file:fileIndex, gap:key}});
       const response = await fetch('/context?' + params);
       if (!response.ok) throw new Error();
       const next = row.nextElementSibling;
@@ -849,7 +856,7 @@ wrap.onclick = () => {{
 }};
 const divider = document.querySelector('#divider');
 const article = divider.parentElement;
-const panel = document.querySelector('#history');
+const documentScroll = matchMedia('(pointer:coarse) and (max-width:1000px)');
 let fraction = 0.34;
 try {{
   const saved = Number(localStorage.getItem('historyFraction'));
@@ -857,7 +864,7 @@ try {{
 }} catch {{}}
 function resizeHistory(value) {{
   fraction = Math.min(0.8, Math.max(0.1, value));
-  panel.style.height = (fraction * 100) + '%';
+  document.querySelector('main').style.setProperty('--history-percent', fraction * 100);
   divider.setAttribute('aria-valuenow', Math.round(fraction * 100));
 }}
 function saveHeight() {{
@@ -875,7 +882,7 @@ divider.addEventListener('pointerdown', e => {{
 }});
 divider.addEventListener('pointermove', e => {{
   if (divider.hasPointerCapture(e.pointerId))
-    resizeHistory(startHeight + (startY - e.clientY) / article.clientHeight);
+    resizeHistory(startHeight + (startY - e.clientY) / (documentScroll.matches ? window.innerHeight : article.clientHeight));
 }});
 divider.addEventListener('lostpointercapture', saveHeight);
 divider.addEventListener('keydown', e => {{
@@ -904,7 +911,51 @@ for (const node of document.querySelectorAll('.tree details')) {{
 }}
 document.querySelector('.children [aria-current]')?.scrollIntoView({{block:'nearest'}});
 const dialog = document.querySelector('dialog');
-const selectedMessage = document.querySelector('#current-message').content.textContent;
+let selectedMessage = document.querySelector('#current-message').content.textContent;
+const tree = document.querySelector('.tree');
+let selectionRequest;
+async function selectFile(link, push) {{
+  selectionRequest?.abort();
+  const request = new AbortController();
+  selectionRequest = request;
+  const url = new URL(link.href);
+  try {{
+    const response = await fetch('/selection' + url.search, {{signal:request.signal}});
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (request.signal.aborted) return;
+    const node = link.closest('details');
+    revision = node.dataset.sha;
+    fileIndex = Number(url.searchParams.get('file'));
+    selectedMessage = document.getElementById('message-' + revision)?.content.textContent || '';
+    diff.querySelector('tbody').innerHTML = data.patch || '<tr><td colspan="3">No changes</td></tr>';
+    document.querySelector('section h2').textContent = data.filename;
+    diff.scrollTo(0, 0);
+    if (documentScroll.matches) window.scrollTo(0, 0);
+    tree.querySelector('[aria-current]')?.removeAttribute('aria-current');
+    tree.querySelector('.graph-row.selected')?.classList.remove('selected');
+    node.open = true;
+    node.closest('.graph-row').classList.add('selected');
+    link.setAttribute('aria-current', 'true');
+    syncComments();
+    if (push && url.href !== location.href) history.pushState({{fileUrl:url.href}}, '', url);
+  }} catch (error) {{
+    if (!request.signal.aborted) location.assign(url);
+  }}
+}}
+const initialFile = tree.querySelector('.children [aria-current]');
+if (initialFile) history.replaceState({{fileUrl:initialFile.href}}, '');
+tree.addEventListener('click', e => {{
+  const link = e.target.closest('.children a');
+  if (!link || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  selectFile(link, true);
+}});
+window.addEventListener('popstate', e => {{
+  const link = [...tree.querySelectorAll('.children a')].find(a => a.href === e.state?.fileUrl);
+  if (link) selectFile(link, false);
+  else location.reload();
+}});
 function showMessage(text) {{
   const [sha, author, date, , ...lines] = text.split('\\n');
   while (lines.length && !lines[0].trim()) lines.shift();
@@ -985,12 +1036,15 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(font)
             return
-        if request.path not in ("/", "/files", "/context"):
+        if request.path not in ("/", "/files", "/context", "/selection"):
             self.send_error(404)
             return
         try:
             query = {k:v[0] for k,v in parse_qs(request.query).items()}
-            if request.path == "/context":
+            if request.path == "/selection":
+                _, filename, _, patch = file_view(query.get("commit", ""), query)
+                page = json.dumps({"filename": filename, "patch": patch}).encode()
+            elif request.path == "/context":
                 sha = query.get("commit", "")
                 index = int(query.get("file", 0))
                 gap = int(query.get("gap", 0))
@@ -1025,7 +1079,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400, "Invalid revision or selection")
             return
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", "application/json" if request.path == "/selection" else "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(page)))
         self.end_headers()
         self.wfile.write(page)

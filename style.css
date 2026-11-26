@@ -33,7 +33,7 @@ dialog code {color:#694793}
 dialog pre {margin:20px 0 0;font:inherit;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 dialog::backdrop {background:#17283880}
 @media(max-width:700px){td small {min-width:2ch}table {font-size:12px}}
-.history {height:min(34dvh,23rem);display:flex;flex-direction:column;background:white}
+.history {flex-shrink:0;height:calc(var(--history-percent,34) * 1%);display:flex;flex-direction:column;background:white}
 .history h2 {background:#edf1f5}
 .tree {overflow:auto;flex:1}
 .tree summary {padding:3px 12px;font-weight:normal;overflow-wrap:anywhere}
@@ -114,3 +114,15 @@ td.hunk {position:relative;padding:2px 54px;text-align:center;white-space:normal
 #comments:disabled {opacity:.4;cursor:default}
 
 #idle-clock {align-self:center;min-inline-size:8ch;flex:none;text-align:right;white-space:nowrap;color:#b6c5d2;font-size:12px;font-variant-numeric:tabular-nums}
+
+/* Let a touch scroll over the code reach the document and the browser toolbar. */
+@media (pointer:coarse) and (max-width:1000px) {
+  body {height:auto;display:block}
+  main,article,section {display:block}
+  main {--history-height:calc(var(--history-percent,34) * 1dvh);min-height:100lvh;padding-bottom:calc(var(--history-height) + 22px)}
+  .scroll {overflow-x:auto;height:auto}
+  .history,#divider {position:fixed;left:0;right:0;z-index:2}
+  .history {bottom:0;height:var(--history-height)}
+  #divider {bottom:var(--history-height)}
+  .tree {overscroll-behavior-y:contain}
+}
