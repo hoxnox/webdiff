@@ -20,13 +20,11 @@ from time import monotonic
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from markdown_it import MarkdownIt
 from pygments import highlight
 from cpp_stdlib import CppStdlibFilter
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import get_lexer_by_name
 
-comment_markdown = MarkdownIt("commonmark", {"html": False, "breaks": True}).disable("image")
 
 parser = argparse.ArgumentParser(
     description="Open a local Git working tree in a browser-based diff viewer.",
@@ -127,6 +125,13 @@ try:
     comments = load_comments(args.comments) if args.comments else {}
 except (ValueError, OSError) as error:
     parser.error(f"--comments: {error}")
+
+if comments:
+    try:
+        from markdown_it import MarkdownIt
+    except ModuleNotFoundError as error:
+        parser.error(f"--comments requires markdown-it-py ({error}). Install the packages in requirements.txt.")
+    comment_markdown = MarkdownIt("commonmark", {"html": False, "breaks": True}).disable("image")
 
 address = re.fullmatch(r"(\[[^\[\]\s]+\]|[^:/?#@\[\]\s]+):([0-9]{1,5})", args.listen)
 if not address or int(address[2]) > 65535:
