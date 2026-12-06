@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 import argparse
+import base64
+import os
 import errno
+import hashlib
 import json
 import re
 import secrets
@@ -29,18 +32,21 @@ from pygments.lexers import get_lexer_by_name
 parser = argparse.ArgumentParser(
     description="Open a local Git working tree in a browser-based diff viewer.",
     formatter_class=argparse.RawDescriptionHelpFormatter,
-    usage="%(prog)s [--listen HOST:PORT] [--timeout SECONDS] [--path PATH] [--commit REV ...] [--comments FILE] [REPO] [-- GIT_DIFF_ARGS...]")
+    usage="%(prog)s [--export FILE_OR_DIR] [--listen HOST:PORT] [--timeout SECONDS] [--path PATH] [--commit REV ...] [--comments FILE] [REPO] [-- GIT_DIFF_ARGS...]")
 parser.add_argument("repo", nargs="?", default=".", help="Git working tree (default: current directory)")
+parser.add_argument("--export", type=Path, metavar="FILE_OR_DIR",
+                    help="write standalone HTML; an existing directory receives a unique filename")
 parser.add_argument("--listen", metavar="HOST:PORT", default="127.0.0.1:8080",
                     help="listen address (default: %(default)s), e.g. [::1]:8080")
 parser.add_argument("--timeout", metavar="SECONDS", type=int, default=3600,
                     help="stop after this many seconds without an HTTP request (default: 3600; 0: run indefinitely)")
 parser.add_argument("--path", help="Limit history to a repository-relative file or directory")
-parser.add_argument("--commit", metavar="REV", action="append", default=[], help="review a commit; repeat for a series in one server")
+parser.add_argument("--commit", metavar="REV", action="append", default=[], help="review a commit; repeat for a series in one review")
 parser.add_argument("--comments", metavar="FILE", type=Path, help="load Markdown review comments from a JSON array")
 parser.add_argument("--agents", action="store_true", help="print the agent launch and linking guide, then exit")
 parser.epilog = """Examples:
   webdiff                                  Browse the current working tree
+  webdiff ~/project --export review.html   Save an offline working-tree snapshot
   webdiff ~/project --path src             Limit history to src
   webdiff ~/project --listen 10.43.0.8:0    Use a free port on this local interface
   webdiff ~/project --timeout 0            Run until stopped manually
@@ -56,27 +62,15 @@ args = parser.parse_args(argv[:separator])
 if args.agents:
     print("""Webdiff agent guide
 
-1. Identify the requested Git working tree and the serving host's actual 10.43.x.x
-   interface address (ip -4 -brief addr). Reuse an existing instance only if
-   it serves the requested repository and comparison.
-2. Run webdiff REPO --listen HOST:0 in a persistent session such as tmux.
-   Each HTTP request resets the idle timeout (default: 3600 seconds). Set --timeout
-   SECONDS before the diff separator, or use --timeout 0 to run indefinitely.
-   For existing commits, use native commit review by default. Resolve each revision
-   with git -C REPO rev-parse --verify 'REV^{commit}'. Put its full SHA in each
-   finding's commit field. Run webdiff REPO --listen HOST:0 --commit SHA --comments FILE
-   with no trailing git diff arguments. For a series, start exactly ONE server:
-   webdiff REPO --listen HOST:0 --commit SHA1 --commit SHA2 --comments FILE
-   Repeat --commit for every revision, including those without findings. Use one
-   JSON array keyed by the individual SHAs and give the user ONE base URL.
-   Select each commit inside the shared history panel.
-   Use custom comparisons only for an explicitly requested aggregate/range diff.
-   Port 0 asks the OS for a free port. Read the actual URL from the startup line.
-3. Link directly to the requested view:
-   Working tree: URL?commit=working
-   Commit:       URL?commit=FULL_SHA (resolve with git rev-parse --verify REV^{commit})
-   Custom diff:  URL?commit=custom (start with the requested comparison)
-   History:      URL
+Generate one standalone HTML review in the nginx publication directory:
+  webdiff REPO --export /var/tmp/webdiff/
+For a commit or series, resolve each revision to its full SHA and use one export:
+  webdiff REPO --export /var/tmp/webdiff/ --commit SHA1 --commit SHA2 --comments FILE
+Without revisions the export shows working changes. Reserve trailing -- GIT_DIFF_ARGS
+for explicitly requested aggregate comparisons. The export directory must exist.
+Use the unique filename printed on success and the configured static base URL.
+On nxbeast verify http://10.43.0.8:9987/FILENAME and return that clickable URL.
+No Webdiff server or idle timer is needed.
    To annotate the review, write a UTF-8 JSON array and pass --comments FILE
    at startup. Example record (replace the example hash with the reviewed SHA):
    {"commit":"0123456789abcdef0123456789abcdef01234567","path":"src/clock.go","side":"new","line":12,"end_line":16,"text":"**Regression test:** call `Describe(-1)`."}
@@ -87,9 +81,7 @@ if args.agents:
    Optionally add a short "title" stating the finding; put the explanation in "text".
    Write basic Markdown in "text": emphasis, inline code, fenced code blocks, lists and links.
    Keep "title" plain text. Use JSON newline escapes for lists and code blocks.
-   Collect all findings for the review before launching the instance.
-4. Verify that the target URL returns HTTP 200, then give the user a clickable
-   link. Leave the instance running for review. The toolbar power button stops it.""")
+   Collect all findings in one JSON array before exporting.""")
     sys.exit(0)
 if args.timeout < 0:
     parser.error("--timeout must be zero or a positive number of seconds")
@@ -168,7 +160,8 @@ style = Path(__file__).with_name("style.css").read_text()
 
 def link(label, active=False, **params):
     css = ' aria-current="true"' if active else ''
-    return f'<a{css} href="?{escape(urlencode(params))}">{label}</a>'
+    prefix = "#" if args.export else "?"
+    return f'<a{css} href="{prefix}{escape(urlencode(params))}">{label}</a>'
 
 
 LANGUAGES = {
@@ -222,15 +215,25 @@ def highlighted_versions(raw, filename):
     if language == "cpp":
         lexer.add_filter(CppStdlibFilter())
     versions = []
-    for oid in index.groups():
+    for side, oid in enumerate(index.groups()):
         if not oid.strip(b"0"):
             versions.append([])
             continue
         try:
             source = git("cat-file", "blob", oid).decode(errors="replace")
         except subprocess.CalledProcessError:
-            versions.append([])
-            continue
+            # Unstaged content often has a diff object ID but no object in Git.
+            path = repo / filename
+            if side != 1 or not path.resolve().is_relative_to(repo) or not path.is_file() or path.is_symlink():
+                versions.append([])
+                continue
+            content = path.read_bytes()
+            algorithm = "sha256" if len(oid) == 64 else "sha1"
+            digest = hashlib.new(algorithm, f"blob {len(content)}\0".encode() + content).hexdigest()
+            if not digest.startswith(oid.decode()):
+                versions.append([])
+                continue
+            source = content.decode(errors="replace")
         lines = source.split("\n")
         if not lines[-1]:
             lines.pop()
@@ -365,10 +368,12 @@ def split_patch(raw, filename, commit, requested_gap=None):
         nonlocal context_rows
         if length <= 0 or old + length - 1 > len(before) or new + length - 1 > len(after):
             return ""
-        if requested_gap == old:
+        if args.export or requested_gap == old:
             context_rows = "".join(unchanged(old + i, new + i) for i in range(length))
         label = f'{length} unchanged {"line" if length == 1 else "lines"}'
         rows.append(f'<tr hidden id="gap-{old}"></tr>')
+        if args.export:
+            rows.append(f'<template id="context-{old}">{context_rows}</template>')
         annotated = any(start <= line < start + length for side, line in anchors
                         for start in [old if side == "old" else new])
         marker = " data-annotated" if annotated else ""
@@ -650,14 +655,16 @@ def file_view(selected, query, offset=0, include_links=False):
     return index, filename, files, patch
 
 
-def render(query):
+def render(query, snapshot=None):
     offset = int(query.get("offset", 0))
     if not 0 <= offset <= 2147483647:
         raise ValueError
     paths = ["--", args.path] if args.path else ["--"]
-    series = len(review_commits) > 1
+    series = len(review_commits) > 1 or snapshot is not None
     log_format = "--format=%x00%H%x00%aI%x00%an%x00%D%x00%s"
-    if series:
+    if series and not review_commits:
+        records = b""
+    elif series:
         records = git("log", "--no-walk=unsorted", "--decorate=full", log_format, *review_commits, "--")
     else:
         records = git("log", "--graph", "--no-color", "--decorate=full", "--branches", "--remotes",
@@ -695,17 +702,34 @@ def render(query):
         for message in messages.decode(errors="replace").split("\0"):
             if message:
                 descriptions[message.partition("\n")[0]] = message
-    index, filename, files, patch = file_view(selected, query, offset, include_links=True)
+    if snapshot is None:
+        index, filename, files, patch = file_view(selected, query, offset, include_links=True)
+    else:
+        entries = snapshot[selected]
+        index = next((i for i, item in enumerate(entries) if (selected, item["filename"]) in comments), 0)
+        first = entries[index] if entries else {"filename": "", "patch": ""}
+        filename, patch = first["filename"], first["patch"]
+        files = ""
+    def children(key):
+        if snapshot is None:
+            return files if key == selected else ""
+        current = index if key == selected else None
+        if key in review_commits:
+            return file_links(changed_files(key), key, offset, current)
+        return comparison_links([item["filename"] for item in snapshot[key]], key, offset, current)
+
     icons = upstream_icons()
     history = []
     special_rows = [] if series else [("working", "Uncommitted changes")]
+    if snapshot is not None and selected == "working":
+        special_rows.append(("working", "Uncommitted changes"))
     if custom is not None:
         special_rows.append(("custom", shlex.join(["git", "diff", *custom_args])))
     for key, title in special_rows:
         active = selected == key
         row_class = "graph-row selected" if active else "graph-row"
         history.append(f'<div class="{row_class}"><details data-sha="{key}" {"open" if active else ""}>'
-                       f'<summary>{escape(title)}</summary><div class="children">{files if active else ""}'
+                       f'<summary>{escape(title)}</summary><div class="children">{children(key)}'
                        '</div></details></div>')
     for lanes, commit in graph_rows:
         drawing = escape(lanes.replace("*", "●").replace("|", "│"))
@@ -738,12 +762,13 @@ def render(query):
         row_class = "graph-row selected" if active else "graph-row"
         history.append(f'<div class="{row_class}"><div class="lanes" aria-hidden="true" style="background:{background}">'
                        f'<span>{drawing}</span></div><details data-sha="{sha}" {"open" if active else ""}>'
-                       f'<summary><code>{sha[:8]}</code>{info} {label}</summary><div class="children">{files if active else ""}</div></details>'
+                       f'<summary><code>{sha[:8]}</code>{info} {label}</summary><div class="children">{children(sha)}</div></details>'
                        f'<template id="message-{sha}">{escape(descriptions[sha])}</template></div>')
     if offset and not series:
         history.append(link("Newer commits", offset=max(0, offset-50)))
     if not series and count > 50:
         history.append(link("Older commits", offset=offset+50))
+    embedded = json.dumps(snapshot, separators=(",", ":")).replace("<", r"\u003c")
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Webdiff · {escape(repo.name)}</title>
 <style>{style}</style><header><span><strong>Webdiff</strong> / {escape(repo.name)}</span>
@@ -756,8 +781,8 @@ stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h
 <button id="comments" aria-controls="diff" aria-pressed="false" aria-label="Show all comments" title="Show all comments">
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
 <path d="M4 4h16v12H9l-5 4zM8 8h8M8 12h6"/></svg></button>
-{'<span id="idle-clock" role="timer" aria-label="Time until idle shutdown" title="Time until idle shutdown"></span>' if args.timeout else ''}
-<button id="shutdown" title="Stop Webdiff" aria-label="Stop Webdiff"><svg width="20" height="20" viewBox="0 0 24 24"
+{'<span id="idle-clock" role="timer" aria-label="Time until idle shutdown" title="Time until idle shutdown"></span>' if args.timeout and snapshot is None else ''}
+<button id="shutdown" {'hidden' if snapshot is not None else ''} title="Stop Webdiff" aria-label="Stop Webdiff"><svg width="20" height="20" viewBox="0 0 24 24"
 fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
 <path d="M12 2v10M7.2 5.6a8 8 0 1 0 9.6 0"/></svg></button></div></header>
 <main><article><section><h2>{escape(filename)}</h2><div id="diff" class="scroll" tabindex="0"><table aria-label="Side-by-side diff">
@@ -771,6 +796,7 @@ fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria
 <pre id="commit-body"></pre></dialog>
 <template id="current-message">{escape(descriptions.get(selected, ""))}</template>
 <script>
+const snapshot = {embedded};
 const idleClock = document.querySelector('#idle-clock');
 if (idleClock) {{
   let deadline = Date.now() + {args.timeout} * 1000;
@@ -863,10 +889,15 @@ async function toggleGap(button) {{
     button.disabled = true;
     try {{
       const params = new URLSearchParams({{commit:revision, file:fileIndex, gap:key}});
-      const response = await fetch('/context?' + params);
-      if (!response.ok) throw new Error();
+      let html;
+      if (snapshot) html = document.getElementById('context-' + key).innerHTML;
+      else {{
+        const response = await fetch('/context?' + params);
+        if (!response.ok) throw new Error();
+        html = await response.text();
+      }}
       const next = row.nextElementSibling;
-      row.insertAdjacentHTML('afterend', await response.text());
+      row.insertAdjacentHTML('afterend', html);
       for (let item = row.nextElementSibling; item && item !== next; item = item.nextElementSibling)
         item.dataset.context = key;
       button.dataset.loaded = '1';
@@ -956,13 +987,18 @@ async function selectFile(link, push) {{
   selectionRequest = request;
   const url = new URL(link.href);
   try {{
-    const response = await fetch('/selection' + url.search, {{signal:request.signal}});
-    if (!response.ok) throw new Error();
-    const data = await response.json();
+    const params = snapshot ? new URLSearchParams(url.hash.slice(1)) : url.searchParams;
+    let data;
+    if (snapshot) data = snapshot[params.get('commit')][Number(params.get('file'))];
+    else {{
+      const response = await fetch('/selection' + url.search, {{signal:request.signal}});
+      if (!response.ok) throw new Error();
+      data = await response.json();
+    }}
     if (request.signal.aborted) return;
     const node = link.closest('details');
     revision = node.dataset.sha;
-    fileIndex = Number(url.searchParams.get('file'));
+    fileIndex = Number(params.get('file'));
     selectedMessage = document.getElementById('message-' + revision)?.content.textContent || '';
     diff.querySelector('tbody').innerHTML = data.patch || '<tr><td colspan="3">No changes</td></tr>';
     document.querySelector('section h2').textContent = data.filename;
@@ -980,7 +1016,11 @@ async function selectFile(link, push) {{
   }}
 }}
 const initialFile = tree.querySelector('.children [aria-current]');
-if (initialFile) history.replaceState({{fileUrl:initialFile.href}}, '');
+const linkedFile = snapshot && location.hash
+  ? [...tree.querySelectorAll('.children a')].find(a => a.hash === location.hash) : null;
+if (linkedFile) selectFile(linkedFile, false);
+const initialUrl = (linkedFile || initialFile)?.href;
+if (initialUrl) history.replaceState({{fileUrl:initialUrl}}, '');
 tree.addEventListener('click', e => {{
   const link = e.target.closest('.children a');
   if (!link || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
@@ -1119,6 +1159,52 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(page)))
         self.end_headers()
         self.wfile.write(page)
+
+
+def export_html(destination):
+    directory = destination.is_dir()
+    if directory:
+        destination = destination / f"review-{secrets.token_hex(16)}.html"
+    snapshot = {}
+    for revision in review_commits or ["custom" if custom is not None else "working"]:
+        if revision == "working":
+            base, entries = working_entries()
+            patches = ((path.decode(errors="replace"), working_patch(base, (status, path)), True)
+                       for status, path in entries)
+        elif revision == "custom":
+            patches = custom
+        else:
+            patches = ((path.decode(errors="replace"), git(*DIFF, "--full-index", "-p", revision, "--", path), True)
+                       for _, path in changed_files(revision))
+        snapshot[revision] = [
+            {"filename": name, "patch": split_patch(raw, name, revision) if standard else
+             f'<tr><td colspan="3">{escape(raw.decode(errors="replace"))}</td></tr>'}
+            for name, raw, standard in patches]
+    page = render({"commit": next(iter(snapshot))}, snapshot)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as output:
+        temporary = Path(output.name)
+    try:
+        temporary.write_text(page, encoding="utf-8")
+        if directory:
+            temporary.chmod(0o644)
+            os.link(temporary, destination)
+        else:
+            temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print(destination.resolve())
+
+
+if args.export:
+    font = Path(__file__).with_name("source-code-pro.woff2").read_bytes()
+    style = style.replace('url("/source-code-pro.woff2")',
+                          'url("data:font/woff2;base64,' + base64.b64encode(font).decode("ascii") + '")')
+    style += ".tools [hidden]{display:none}"
+    try:
+        export_html(args.export)
+    except OSError as error:
+        parser.exit(1, f"webdiff: {error}\n")
+    sys.exit(0)
 
 
 class Server(ThreadingHTTPServer):

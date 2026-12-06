@@ -32,19 +32,31 @@ The server stops after one hour without an HTTP request. A countdown beside the 
 
 Use `--timeout 0` to keep it running until you stop it manually.
 
+## Standalone HTML
+
+Run `webdiff /path/to/repo --export review.html` to save a working-tree comparison.
+Pass `--commit REV` once or several times to export specific commits, or append
+`-- GIT_DIFF_ARGS` for a custom comparison. Add `--comments FILE` for annotations.
+Open the file directly in a browser or serve it with nginx. The snapshot embeds the
+font, file lists, highlighted patches and available unchanged context. Anyone with
+the file can read its embedded source, including folded lines.
+
+Passing an existing directory, such as `--export /var/tmp/webdiff/`, generates
+a unique `review-<random>.html` and prints its absolute path. Configure a static
+web root for that directory and substitute your own base URL in the instructions below.
+Static files remain available until removed.
+
 ## Agent setup
 
-Copy this block into your repository's `AGENTS.md` or `CLAUDE.md`. For a personal Codex default across repositories, use `~/.codex/AGENTS.md`. Adjust the executable path and LAN subnet for your installation.
+Copy this block into your repository's `AGENTS.md` or `CLAUDE.md`. For a personal Codex default across repositories, use `~/.codex/AGENTS.md`. Adjust the executable path, publishing directory and static base URL for your installation.
 
 ```markdown
 ## Showing Git changes
 
-- When I ask to see a diff, a commit, or what changed, open that comparison in Webdiff even if I do not mention Webdiff by name.
-- Run `~/devel/webdiff/webdiff --agents` for the launch syntax and direct links. Reuse a matching instance or start one in a persistent session on the serving host's actual 10.43 address. Use port 0 to pick a free port and read the URL from the startup output.
-- When I ask for inline review comments, write the findings to a JSON file and pass it with `--comments FILE`. Use `line` for a single line and add an inclusive `end_line` for a block. Use basic Markdown in the JSON `text` field for emphasis, inline code, lists, fenced code blocks, and links. Keep `title` plain text.
-- For reviews of existing commits, resolve each revision to its full SHA and anchor each finding to that commit. Start Webdiff with `--commit SHA --comments FILE` and link to `?commit=FULL_SHA`. For a series in the same repository, launch exactly one Webdiff process with one port, one combined comments file, and repeated `--commit SHA` options. Return one base URL for the whole review; all commits are selectable in its history panel. Reserve `-- ...` and the `custom` key for explicitly requested aggregate comparisons.
-- Webdiff stops after one hour without an HTTP request by default. Each request resets the timer. For another idle timeout, pass `--timeout SECONDS` before the Git diff separator. Use `--timeout 0` when I ask to keep the server running indefinitely.
-- Verify that the direct URL opens the requested comparison, include the clickable link in your reply, and leave the server running for review.
+- When asked to show a diff, commit, or what changed, generate a standalone Webdiff HTML file. Run `~/devel/webdiff/webdiff --agents` for the comparison and annotation syntax.
+- On nxbeast run `~/devel/webdiff/webdiff REPO --export /var/tmp/webdiff/`. The existing directory receives a unique filename. Publish only the resulting HTML there. Return the verified clickable nginx URL `http://10.43.0.8:9987/FILENAME`. Use static export by default, including for annotated reviews.
+- For existing commits resolve full SHAs and repeat `--commit SHA` in one export for the whole series. Put inline findings in one JSON array passed via `--comments FILE`, keyed by each full SHA. Use `working` for uncommitted changes. Reserve trailing `-- GIT_DIFF_ARGS` and the `custom` key for requested aggregate comparisons.
+- Anchor findings with `path`, `side`, `line` and optional inclusive `end_line`. Keep `title` plain text. The `text` field supports basic Markdown, including emphasis, inline code, lists, fenced code blocks and links.
 ```
 
 ## Reading a diff
@@ -103,10 +115,10 @@ Replace the example hash below with that SHA and save the array as `review.json`
 ```
 
 ```sh
-.venv/bin/python webdiff /path/to/repo --commit HEAD~1 --comments review.json
+.venv/bin/python webdiff /path/to/repo --export review.html --commit HEAD~1 --comments review.json
 ```
 
-Open the printed URL or share `/?commit=FULL_SHA`. Webdiff opens the first annotated file in the selected commit. For a multi-commit review, put all findings in the same array, keyed by their own commit SHAs. Launch once, for example `webdiff /path/to/repo --commit HEAD~2 --commit HEAD~1 --commit HEAD --comments review.json`, and share the single base URL. Use its repository-relative path and a 1-based source line number. Use `old` for the left pane or `new` for the right. The comparison key is `working`, `custom` for a startup diff, or a full commit hash. For custom patches use the path displayed in the viewer. Comments on folded context appear when you expand it. Comments are loaded at startup. For durable links, anchor them to a commit: edits to the working tree can move line numbers.
+Open or share the generated HTML file. Webdiff opens the first annotated file in the selected commit. For a multi-commit review, put all findings in the same array, keyed by their own commit SHAs. Export once, for example `webdiff /path/to/repo --export review.html --commit HEAD~2 --commit HEAD~1 --commit HEAD --comments review.json`, and share that file. Use its repository-relative path and a 1-based source line number. Use `old` for the left pane or `new` for the right. The comparison key is `working`, `custom` for a startup diff, or a full commit hash. For custom patches use the path displayed in the viewer. Comments on folded context appear when you expand it. Comments are loaded at startup. For durable links, anchor them to a commit: edits to the working tree can move line numbers.
 
 Use the speech-bubble toolbar button to show or hide all comments in the current file. Showing all also opens folded context containing a comment.
 
